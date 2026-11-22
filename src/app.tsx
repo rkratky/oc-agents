@@ -1,0 +1,808 @@
+import { appendFile, mkdir } from "node:fs/promises";
+import path from "node:path";
+import { createTwoFilesPatch } from "diff";
+import { Box, Text, useApp, useInput } from "ink";
+import type React from "react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  type AgentState,
+  type Discovery,
+  discover,
+  filterGlobalOnly,
+  mergeApiAgents,
+} from "./discovery/sources.js";
+import { buildPlan, resolveTargetFile, type Target } from "./edit/plan.js";
+import { applyPlan, undoLast } from "./edit/transaction.js";
+import type { EditPlan, ModelRef, RowRef } from "./edit/types.js";
+import { formatModelRef, modelRefsEqual, parseModelRef } from "./model/ref.js";
+import { collectSecretValues, redactText, sanitizeDisplay } from "./security/secrets.js";
+import { type Catalog, fetchCatalog, type Priority, topRanked } from "./sources/modelCompare.js";
+import {
+  listAgents,
+  listModels,
+  type ModelCatalog,
+  type OpenCodeModel,
+} from "./sources/opencode.js";
+import { cacheDir, stateDir } from "./util/paths.js";
+
+type Props = {
+  location: string;
+  offline?: boolean;
+  noApi?: boolean;
+  globalOnly?: boolean;
+  refresh?: boolean;
+  catalogUrl?: string;
+};
+
+type UiRow = {
+  key: string;
+  label: string;
+  group: string;
+  row: RowRef;
+  agent?: AgentState;
+  model?: ModelRef;
+  source?: string;
+  hidden?: boolean;
+  disabled?: boolean;
+  definitionCount?: number;
+};
+
+type PickerItem = {
+  label: string;
+  section: "alias" | "mc" | "opencode" | "custom";
+  model: ModelRef;
+  note?: string;
+  variants: string[];
+};
+
+type Modal = "picker" | "variant" | "diff" | "help" | "custom" | null;
+
+export function App(props: Props): React.ReactElement {
+  const app = useApp();
+  const [discovery, setDiscovery] = useState<Discovery | null>(null);
+  const [models, setModels] = useState<ModelCatalog | null>(null);
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [catalogAge, setCatalogAge] = useState<string>("");
+  const [cursor, setCursor] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [modal, setModal] = useState<Modal>(null);
+  const [filter, setFilter] = useState("");
+  const [agentFilter, setAgentFilter] = useState("");
+  const [filterMode, setFilterMode] = useState(false);
+  const [pickerCursor, setPickerCursor] = useState(0);
+  const [priority, setPriority] = useState<Priority>("balanced");
+  const [pending, setPending] = useState<{ model: ModelRef; variants: string[] } | null>(null);
+  const [variantCursor, setVariantCursor] = useState(0);
+  const [plan, setPlan] = useState<EditPlan | null>(null);
+  const [diff, setDiff] = useState("");
+  const [message, setMessage] = useState("Loading...");
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [showHidden, setShowHidden] = useState(false);
+  const [target, setTarget] = useState<Target>({ kind: "global" });
+  const [customValue, setCustomValue] = useState("");
+  const [secrets, setSecrets] = useState<string[]>([]);
+
+  const load = async (keepMessage = false) => {
+    setMessage("Loading...");
+    try {
+      let nextDiscovery = await discover(props.location);
+      if (props.globalOnly) nextDiscovery = filterGlobalOnly(nextDiscovery);
+      if (process.env.OC_AGENTS_DEBUG) {
+        await mkdir(stateDir(), { recursive: true, mode: 0o700 });
+        await appendFile(
+          path.join(stateDir(), "debug.log"),
+          JSON.stringify({
+            at: new Date().toISOString(),
+            location: nextDiscovery.info.location,
+            warnings: nextDiscovery.warnings,
+            sources: nextDiscovery.sources.map((source) => source.path),
+          }) + "\n",
+        );
+      }
+      setSecrets(collectSecretValues(nextDiscovery.sources));
+      if (!props.noApi && !props.globalOnly) {
+        const api = await listAgents({
+          location: props.location,
+          waitMs: 1500,
+          expected: (agents) => {
+            const byId = new Map(agents.map((agent) => [agent.id, agent]));
+            return nextDiscovery.agents.every((agent) => {
+              if (!agent.builtin) return byId.has(agent.id);
+              if (!agent.effectiveModel) return true;
+              const apiAgent = byId.get(agent.id);
+              return Boolean(
+                apiAgent?.model && apiAgent.model.modelID === agent.effectiveModel.modelID,
+              );
+            });
+          },
+        });
+        nextDiscovery = mergeApiAgents(nextDiscovery, api.agents, api.approximate);
+      }
+      setDiscovery(nextDiscovery);
+      setWarnings(nextDiscovery.warnings);
+      const modelCatalog = await listModels({
+        location: props.location,
+        noApi: props.noApi,
+      });
+      setModels(modelCatalog);
+      try {
+        const result = await fetchCatalog({
+          cacheDir: cacheDir(),
+          offline: props.offline,
+          refresh: props.refresh,
+          url: props.catalogUrl,
+        });
+        setCatalog(result.catalog);
+        const age = Math.round((Date.now() - result.fetchedAt) / 60000);
+        setCatalogAge(age < 60 ? `${age}m old` : `${Math.round(age / 60)}h old`);
+        if (result.warning) setMessage(result.warning);
+      } catch (error) {
+        setCatalog(null);
+        setCatalogAge("unavailable");
+        setMessage(`Model Compare unavailable: ${(error as Error).message}`);
+      }
+      if (modelCatalog.warning) setMessage(modelCatalog.warning);
+      if (!keepMessage) setMessage("");
+    } catch (error) {
+      setMessage(`Error: ${(error as Error).message}`);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const rows = useMemo(
+    () => (discovery ? buildRows(discovery, showHidden) : []),
+    [discovery, showHidden],
+  );
+  const visibleRows = rows.filter((row) => rowMatches(row, agentFilter));
+  const current = visibleRows[Math.min(cursor, Math.max(0, visibleRows.length - 1))];
+
+  useEffect(() => {
+    if (cursor >= visibleRows.length) setCursor(Math.max(0, visibleRows.length - 1));
+  }, [visibleRows.length, cursor]);
+
+  const pickerItems = useMemo(
+    () => buildPickerItems(models, catalog, priority),
+    [models, catalog, priority],
+  );
+  const filteredPicker = pickerItems.filter((item) =>
+    item.label.toLowerCase().includes(filter.toLowerCase()),
+  );
+
+  const openPicker = () => {
+    const rowsToUse =
+      selected.size > 0 ? rows.filter((row) => selected.has(row.key)) : current ? [current] : [];
+    if (rowsToUse.length === 0) {
+      setMessage("Nothing selected");
+      return;
+    }
+    setPending(null);
+    setFilter("");
+    setPickerCursor(0);
+    setModal("picker");
+  };
+
+  const chooseModel = async (item: PickerItem) => {
+    if (item.section === "custom") {
+      setCustomValue("");
+      setModal("custom");
+      return;
+    }
+    const model = item.model;
+    if (item.section === "alias" || item.variants.length === 0) {
+      await preview(model);
+      return;
+    }
+    setPending({
+      model,
+      variants: [model.variant ?? "", ...item.variants.filter((v) => v !== model.variant)],
+    });
+    setVariantCursor(0);
+    setModal("variant");
+  };
+
+  const preview = async (model: ModelRef, actionKind: "set" | "clear" = "set") => {
+    if (!discovery) return;
+    const rowsToUse =
+      selected.size > 0 ? rows.filter((row) => selected.has(row.key)) : current ? [current] : [];
+    try {
+      const next = await buildPlan(
+        discovery,
+        rowsToUse.map((row) => row.row),
+        model,
+        target,
+        actionKind,
+      );
+      const diffs = next.files.map((file) =>
+        createTwoFilesPatch(file.path, file.path, file.before, file.after, "before", "after", {
+          context: 3,
+        }),
+      );
+      setPlan(next);
+      setDiff(redactText(diffs.join("\n"), secrets));
+      setModal("diff");
+      setMessage("");
+    } catch (error) {
+      setModal(null);
+      setMessage(`Cannot plan: ${(error as Error).message}`);
+    }
+  };
+
+  const awaitPreview = (model: ModelRef) => {
+    void preview(model);
+  };
+
+  const apply = async () => {
+    if (!plan) return;
+    if (plan.files.length === 0) {
+      setModal(null);
+      setPlan(null);
+      setMessage("No changes");
+      return;
+    }
+    try {
+      await applyPlan(plan, { stateDir: stateDir() });
+      setModal(null);
+      setPlan(null);
+      await load(true);
+      setMessage(`Applied ${plan.files.length} file(s). Press u to undo.`);
+    } catch (error) {
+      setMessage(`Apply failed: ${(error as Error).message}`);
+    }
+  };
+
+  const undo = async () => {
+    try {
+      const result = await undoLast(stateDir());
+      if (!result) {
+        setMessage("Nothing to undo");
+        return;
+      }
+      await load(true);
+      setMessage(`Undo restored ${result.restored} file(s), skipped ${result.skipped}`);
+    } catch (error) {
+      setMessage(`Undo failed: ${(error as Error).message}`);
+    }
+  };
+
+  useInput((input, key) => {
+    if (modal === "diff") {
+      if (key.return || input === "y") void apply();
+      else if (key.escape || input === "n") {
+        setModal(null);
+        setPlan(null);
+      }
+      return;
+    }
+    if (modal === "help") {
+      if (key.escape || input === "?" || input === "q") setModal(null);
+      return;
+    }
+    if (modal === "variant") {
+      if (!pending) return;
+      if (key.upArrow) setVariantCursor((value) => Math.max(0, value - 1));
+      else if (key.downArrow)
+        setVariantCursor((value) => Math.min(pending.variants.length - 1, value + 1));
+      else if (key.escape) setModal(null);
+      else if (key.return) {
+        const variant = pending.variants[variantCursor] ?? "";
+        const model = { ...pending.model, ...(variant ? { variant } : { variant: undefined }) };
+        setModal(null);
+        void preview(model);
+      }
+      return;
+    }
+    if (modal === "custom") {
+      if (key.escape) {
+        setModal("picker");
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setCustomValue((value) => value.slice(0, -1));
+        return;
+      }
+      if (key.return) {
+        try {
+          const model = parseModelRef(customValue);
+          setModal(null);
+          awaitPreview(model);
+        } catch (error) {
+          setMessage(`Invalid model id: ${(error as Error).message}`);
+        }
+        return;
+      }
+      if (input && !key.ctrl && !key.meta) setCustomValue((value) => value + input);
+      return;
+    }
+    if (modal === "picker") {
+      if (key.escape) {
+        setModal(null);
+        setFilter("");
+        return;
+      }
+      if (key.upArrow) setPickerCursor((value) => Math.max(0, value - 1));
+      else if (key.downArrow)
+        setPickerCursor((value) => Math.min(filteredPicker.length - 1, value + 1));
+      else if (key.tab) {
+        setPriority((value) =>
+          value === "balanced" ? "price" : value === "price" ? "quality" : "balanced",
+        );
+        setPickerCursor(0);
+      } else if (key.return) {
+        const item = filteredPicker[pickerCursor];
+        if (item) void chooseModel(item);
+      } else if (key.backspace || key.delete) {
+        setFilter((value) => value.slice(0, -1));
+      } else if (input && !key.ctrl && !key.meta) {
+        setFilter((value) => value + input);
+        setPickerCursor(0);
+      }
+      return;
+    }
+
+    if (filterMode) {
+      if (key.escape) {
+        setFilterMode(false);
+        setAgentFilter("");
+        return;
+      }
+      if (key.return) {
+        setFilterMode(false);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setAgentFilter((value) => value.slice(0, -1));
+        setCursor(0);
+        return;
+      }
+      if (input && !key.ctrl && !key.meta) {
+        setAgentFilter((value) => value + input);
+        setCursor(0);
+      }
+      return;
+    }
+    if (input === "/") {
+      setFilterMode(true);
+      setAgentFilter("");
+      return;
+    }
+    if (input === "q") {
+      app.exit();
+      return;
+    }
+    if (input === "?") {
+      setModal("help");
+      return;
+    }
+    if (key.upArrow) setCursor((value) => Math.max(0, value - 1));
+    else if (key.downArrow) setCursor((value) => Math.min(visibleRows.length - 1, value + 1));
+    else if (input === " ") {
+      if (!current) return;
+      const next = new Set(selected);
+      if (next.has(current.key)) next.delete(current.key);
+      else next.add(current.key);
+      setSelected(next);
+    } else if (input === "a") {
+      setSelected(new Set(visibleRows.map((row) => row.key)));
+    } else if (input === "A") {
+      setSelected(new Set());
+    } else if (input === "m" || key.return) {
+      openPicker();
+    } else if (input === "c") {
+      if (!discovery || !current) return;
+      void preview({ form: "unknown", providerID: "", modelID: "", raw: "" }, "clear");
+    } else if (input === "u") {
+      void undo();
+    } else if (input === "g") {
+      setTarget({ kind: "global" });
+      setMessage("New entries: Global");
+    } else if (input === "p") {
+      if (!discovery?.info.projectRoot || discovery.projectDisabled || discovery.info.homeWide) {
+        setMessage("Project target unavailable");
+      } else {
+        setTarget({ kind: "project" });
+        setMessage("New entries: Project");
+      }
+    } else if (input === "h") {
+      setShowHidden((value) => !value);
+    } else if (input === "r") {
+      void load();
+    }
+  });
+
+  if (!discovery) {
+    return (
+      <Box flexDirection="column">
+        <Text bold>oc-agents</Text>
+        <Text>{message}</Text>
+      </Box>
+    );
+  }
+
+  const columns = process.stdout.columns ?? 100;
+  const listWidth = Math.max(38, Math.min(72, Math.floor(columns * 0.55)));
+  const detailWidth = Math.max(28, columns - listWidth - 2);
+  const maxRows = Math.max(8, (process.stdout.rows ?? 24) - 9);
+  const start = Math.max(
+    0,
+    Math.min(cursor - Math.floor(maxRows / 2), visibleRows.length - maxRows),
+  );
+  const windowRows = visibleRows.slice(start, start + maxRows);
+  return (
+    <Box flexDirection="column">
+      <Header discovery={discovery} catalogAge={catalogAge} message={message} />
+      {warnings.slice(0, 3).map((warning) => (
+        <Text key={warning} color="yellow">
+          ! {sanitizeDisplay(warning)}
+        </Text>
+      ))}
+      {agentFilter || filterMode ? (
+        <Text color="cyan">
+          filter: {agentFilter}
+          {filterMode ? " (typing)" : ""}
+        </Text>
+      ) : null}
+      {modal === "help" ? (
+        <Help />
+      ) : (
+        <Box>
+          <Box flexDirection="column" width={listWidth}>
+            <RowList
+              rows={windowRows}
+              cursor={cursor - start}
+              selected={selected}
+              width={listWidth}
+            />
+          </Box>
+          <Box flexDirection="column" width={detailWidth} paddingLeft={1}>
+            <Detail row={current} discovery={discovery} width={detailWidth} />
+          </Box>
+        </Box>
+      )}
+      <Footer selected={selected.size} target={target.kind} />
+      {modal === "picker" ? (
+        <Picker
+          items={filteredPicker}
+          cursor={pickerCursor}
+          filter={filter}
+          priority={priority}
+          total={pickerItems.length}
+        />
+      ) : null}
+      {modal === "variant" && pending ? (
+        <Variant variants={pending.variants} cursor={variantCursor} model={pending.model} />
+      ) : null}
+      {modal === "custom" ? (
+        <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
+          <Text bold>Custom model id</Text>
+          <Text>{customValue || "(provider/model or provider/model#variant)"}</Text>
+          <Text dimColor>enter accept · esc back</Text>
+        </Box>
+      ) : null}
+      {modal === "diff" && plan ? <Diff diff={diff} plan={plan} /> : null}
+    </Box>
+  );
+}
+
+function buildRows(discovery: Discovery, showHidden: boolean): UiRow[] {
+  const rows: UiRow[] = [];
+  for (const value of discovery.defaults) {
+    rows.push({
+      key: `default:${value.key}:${value.file ?? ""}`,
+      label: value.key === "model" ? "Default model" : "Small model",
+      group: "Defaults",
+      row: { type: "default", file: value.file, key: value.key },
+      model: value.value,
+      source: value.file ?? "env",
+    });
+  }
+  for (const agent of discovery.agents) {
+    if (agent.hidden && !showHidden) continue;
+    if (agent.builtin) {
+      rows.push({
+        key: `builtin:${agent.id}`,
+        label: agent.name,
+        group: "Built-ins",
+        row: { type: "builtin", agentID: agent.id },
+        agent,
+        model: agent.effectiveModel,
+        source: agent.effectiveSource ?? "inherits default",
+        hidden: agent.hidden,
+        disabled: agent.disabled,
+      });
+      continue;
+    }
+    const definitions = [...agent.definitions].sort((a, b) => a.precedence - b.precedence);
+    for (const [index, definition] of definitions.entries()) {
+      const scope =
+        definition.scope === "project"
+          ? "Project"
+          : definition.scope === "env"
+            ? "Environment"
+            : definition.scope === "system"
+              ? "System"
+              : "Global";
+      rows.push({
+        key: `definition:${definition.file ?? ""}:${agent.id}:${index}`,
+        label: agent.id,
+        group: scope,
+        row: { type: "definition", file: definition.file, agentID: agent.id },
+        agent,
+        model: agent.effectiveModel,
+        source: definition.file ?? "env content",
+        hidden: agent.hidden,
+        disabled: agent.disabled,
+        definitionCount: definitions.length,
+      });
+    }
+  }
+  const order = ["Defaults", "Built-ins", "Global", "Project", "Environment", "System"];
+  return rows.sort((a, b) => {
+    const group = order.indexOf(a.group) - order.indexOf(b.group);
+    return group !== 0 ? group : a.label.localeCompare(b.label);
+  });
+}
+
+function buildPickerItems(
+  models: ModelCatalog | null,
+  catalog: Catalog | null,
+  priority: Priority,
+): PickerItem[] {
+  const items: PickerItem[] = [];
+  const aliasNames = ["balanced", "price", "quality"];
+  for (const name of aliasNames) {
+    const id = `model-compare/${name}`;
+    const entry = models?.models.find(
+      (model) => model.providerID === "openrouter" && model.id === id,
+    );
+    if (!entry || entry.enabled === false || entry.name?.endsWith("(unavailable)")) continue;
+    items.push({
+      label: `Model Compare: ${name}`,
+      section: "alias",
+      model: parseModelRef(`openrouter/${id}`),
+      note: models?.source === "cli" ? "unverified (API unavailable)" : entry.name,
+      variants: [],
+    });
+  }
+  if (catalog) {
+    for (const model of topRanked(catalog, priority, 10)) {
+      const ref = parseModelRef(`openrouter/${model.id}`);
+      const api = models?.models.find(
+        (entry) => entry.providerID === "openrouter" && entry.id === model.id,
+      );
+      const variants = api?.variants.map((variant) => variant.id) ?? [];
+      const auto =
+        model.quality_effort && variants.includes(model.quality_effort)
+          ? model.quality_effort
+          : undefined;
+      items.push({
+        label: model.name ?? model.id,
+        section: "mc",
+        model: { ...ref, ...(auto ? { variant: auto } : {}) },
+        note: `#${catalog.rankings[priority].indexOf(model.id) + 1} · q ${model.quality ?? "?"} · $${model.pricing?.blended_per_1m ?? "?"}/M`,
+        variants,
+      });
+    }
+  }
+  for (const model of models?.models ?? []) {
+    if (!model.enabled) continue;
+    items.push({
+      label: `${model.providerID}/${model.id}`,
+      section: "opencode",
+      model: parseModelRef(`${model.providerID}/${model.id}`),
+      note: model.name,
+      variants: model.variants.map((variant) => variant.id),
+    });
+  }
+  items.push({
+    label: "Custom model id...",
+    section: "custom",
+    model: { form: "unknown", providerID: "", modelID: "", raw: "" },
+    variants: [],
+  });
+  return items;
+}
+
+function rowMatches(row: UiRow, filter: string): boolean {
+  if (!filter) return true;
+  const value =
+    `${row.label} ${row.group} ${row.model ? formatModelRef(row.model) : ""} ${row.source ?? ""}`.toLowerCase();
+  return value.includes(filter.toLowerCase());
+}
+
+function Header(props: {
+  discovery: Discovery;
+  catalogAge: string;
+  message: string;
+}): React.ReactElement {
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      <Text bold>
+        oc-agents 0.1.0 · {sanitizeDisplay(props.discovery.info.location)} · catalog{" "}
+        {props.catalogAge}
+      </Text>
+      {props.message ? <Text color="yellow">{props.message}</Text> : null}
+    </Box>
+  );
+}
+
+function RowList(props: {
+  rows: UiRow[];
+  cursor: number;
+  selected: Set<string>;
+  width: number;
+}): React.ReactElement {
+  if (props.rows.length === 0) return <Text dimColor>No agents found</Text>;
+  let lastGroup = "";
+  return (
+    <Box flexDirection="column">
+      {props.rows.map((row, index) => {
+        const group = row.group !== lastGroup ? row.group : "";
+        lastGroup = row.group;
+        const checked = props.selected.has(row.key) ? "[x]" : "[ ]";
+        return (
+          <Box key={row.key} flexDirection="column">
+            {group ? (
+              <Text bold color="cyan">
+                {group}
+              </Text>
+            ) : null}
+            <Text
+              color={index === props.cursor ? "green" : undefined}
+              inverse={index === props.cursor}
+              wrap="truncate"
+            >
+              {index === props.cursor ? ">" : " "} {checked} {sanitizeDisplay(row.label)}
+              {row.hidden ? " (hidden)" : ""}
+              {row.disabled ? " (disabled)" : ""}{" "}
+              {sanitizeDisplay(row.model ? formatModelRef(row.model) : "inherits default")}
+            </Text>
+          </Box>
+        );
+      })}
+    </Box>
+  );
+}
+
+function Detail(props: { row?: UiRow; discovery: Discovery; width: number }): React.ReactElement {
+  const row = props.row;
+  if (!row) return <Text dimColor>No selection</Text>;
+  return (
+    <Box flexDirection="column">
+      <Text bold wrap="truncate">
+        {row.label}
+      </Text>
+      <Text wrap="truncate">group: {row.group}</Text>
+      {row.agent ? <Text>mode: {row.agent.mode}</Text> : null}
+      {row.agent?.description ? <Text>description: {row.agent.description}</Text> : null}
+      <Text wrap="truncate">model: {row.model ? formatModelRef(row.model) : "not set"}</Text>
+      <Text wrap="truncate">source: {sanitizeDisplay(row.source ?? "unknown")}</Text>
+      {row.definitionCount && row.definitionCount > 1 ? (
+        <Text color="yellow">{row.definitionCount} definitions; effective one shown</Text>
+      ) : null}
+      {row.agent && row.agent.definitions.length > 0 ? (
+        <Box flexDirection="column" marginTop={1}>
+          <Text bold>Definitions</Text>
+          {row.agent.definitions.map((definition, index) => (
+            <Text key={`${definition.file}:${index}`} dimColor>
+              {definition.file ?? "env content"}:{" "}
+              {definition.model ? formatModelRef(definition.model) : "not set"}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
+    </Box>
+  );
+}
+
+function Footer(props: { selected: number; target: string }): React.ReactElement {
+  return (
+    <Box marginTop={1}>
+      <Text dimColor>
+        {props.selected} sel · {props.target} · space select · enter/m model · u undo · ? help · q
+        quit
+      </Text>
+    </Box>
+  );
+}
+
+function Picker(props: {
+  items: PickerItem[];
+  cursor: number;
+  filter: string;
+  priority: Priority;
+  total: number;
+}): React.ReactElement {
+  const start = Math.max(0, Math.min(props.cursor - 8, props.items.length - 18));
+  const visible = props.items.slice(start, start + 18);
+  return (
+    <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
+      <Text bold>Choose a model for the selected rows</Text>
+      <Text>filter: {props.filter || "(type to search)"}</Text>
+      <Text>
+        priority: <Text bold>{props.priority}</Text> · tab switches · {props.total} models
+      </Text>
+      {visible.map((item, index) => {
+        const absolute = start + index;
+        return (
+          <Text key={`${item.section}:${item.label}:${index}`} inverse={absolute === props.cursor}>
+            {item.section === "alias"
+              ? "ALIAS "
+              : item.section === "mc"
+                ? "MC    "
+                : item.section === "custom"
+                  ? "CUSTOM"
+                  : "OC    "}
+            {item.label} {item.model.variant ? `#${item.model.variant}` : ""} {item.note ?? ""}
+          </Text>
+        );
+      })}
+      <Text dimColor>enter choose · esc cancel · type to filter</Text>
+    </Box>
+  );
+}
+
+function Variant(props: {
+  variants: string[];
+  cursor: number;
+  model: ModelRef;
+}): React.ReactElement {
+  return (
+    <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
+      <Text bold>Variant for {formatModelRef(props.model)}</Text>
+      {props.variants.map((variant, index) => (
+        <Text key={variant || "default"} inverse={index === props.cursor}>
+          {variant || "model default"}
+        </Text>
+      ))}
+      <Text dimColor>enter choose · esc cancel</Text>
+    </Box>
+  );
+}
+
+function Diff(props: { diff: string; plan: EditPlan }): React.ReactElement {
+  const lines = props.diff.split("\n").slice(0, 40);
+  return (
+    <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
+      <Text bold>{props.plan.summary}</Text>
+      {props.plan.warnings.map((warning) => (
+        <Text key={warning} color="yellow">
+          ! {warning}
+        </Text>
+      ))}
+      {lines.map((line, index) => (
+        <Text
+          key={index}
+          color={
+            line.startsWith("+")
+              ? "green"
+              : line.startsWith("-")
+                ? "red"
+                : line.startsWith("@@")
+                  ? "cyan"
+                  : undefined
+          }
+        >
+          {line}
+        </Text>
+      ))}
+      <Text dimColor>enter/y apply · esc/n cancel</Text>
+    </Box>
+  );
+}
+
+function Help(): React.ReactElement {
+  return (
+    <Box flexDirection="column" borderStyle="round" paddingX={1}>
+      <Text bold>Keys</Text>
+      <Text>↑/↓ move · space select · a select all · A clear</Text>
+      <Text>enter/m model picker · c clear model · u undo</Text>
+      <Text>/ filter agents · g global target · p project target</Text>
+      <Text>h hidden · r reload</Text>
+      <Text>? help · q quit</Text>
+      <Text dimColor>esc closes this help</Text>
+    </Box>
+  );
+}

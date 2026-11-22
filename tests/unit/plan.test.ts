@@ -1,0 +1,129 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { discover } from "../../src/discovery/sources.js";
+import { buildPlan } from "../../src/edit/plan.js";
+import { applyPlan, undoLast } from "../../src/edit/transaction.js";
+import { parseModelRef } from "../../src/model/ref.js";
+
+const dirs: string[] = [];
+async function fixture(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oc-agents-plan-"));
+  dirs.push(dir);
+  return dir;
+}
+async function write(file: string, text: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, text, "utf8");
+}
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+const price = parseModelRef("openrouter/model-compare/price");
+
+describe("buildPlan", () => {
+  it("plans and applies a Markdown and a JSONC definition", async () => {
+    const root = await fixture();
+    const global = path.join(root, "global");
+    const project = path.join(root, "project");
+    await mkdir(path.join(project, ".git"), { recursive: true });
+    await write(
+      path.join(global, "agents", "builder.md"),
+      "---\nmodel: openrouter/old/builder\n---\nBody\n",
+    );
+    await write(
+      path.join(project, "opencode.json"),
+      JSON.stringify({ agents: { reviewer: { model: "openrouter/old/reviewer" } } }, null, 2) +
+        "\n",
+    );
+    const discovery = await discover(project, {
+      HOME: path.join(root, "home"),
+      OPENCODE_CONFIG_DIR: global,
+    });
+    const builderDef = discovery.definitions.find((definition) => definition.agentID === "builder");
+    const reviewerDef = discovery.definitions.find(
+      (definition) => definition.agentID === "reviewer",
+    );
+    expect(builderDef?.file).toBeTruthy();
+    expect(reviewerDef?.file).toBeTruthy();
+    const plan = await buildPlan(
+      discovery,
+      [
+        { type: "definition", file: builderDef!.file!, agentID: "builder" },
+        { type: "definition", file: reviewerDef!.file!, agentID: "reviewer" },
+      ],
+      price,
+      { kind: "global" },
+    );
+    expect(plan.files).toHaveLength(2);
+    await applyPlan(plan, { stateDir: path.join(root, "state") });
+    expect(await readFile(path.join(global, "agents", "builder.md"), "utf8")).toContain(
+      "model: openrouter/model-compare/price",
+    );
+    expect(await readFile(path.join(project, "opencode.json"), "utf8")).toContain(
+      "openrouter/model-compare/price",
+    );
+    await undoLast(path.join(root, "state"));
+    expect(await readFile(path.join(global, "agents", "builder.md"), "utf8")).toContain(
+      "openrouter/old/builder",
+    );
+  });
+
+  it("creates a global config for a built-in override", async () => {
+    const root = await fixture();
+    const global = path.join(root, "global");
+    const project = path.join(root, "project");
+    await mkdir(path.join(project, ".git"), { recursive: true });
+    await write(path.join(global, "opencode.json"), "{}\n");
+    const discovery = await discover(project, {
+      HOME: path.join(root, "home"),
+      OPENCODE_CONFIG_DIR: global,
+    });
+    const plan = await buildPlan(discovery, [{ type: "builtin", agentID: "plan" }], price, {
+      kind: "global",
+    });
+    await applyPlan(plan, { stateDir: path.join(root, "state") });
+    expect(await readFile(path.join(global, "opencode.json"), "utf8")).toContain('"plan"');
+    expect(await readFile(path.join(global, "opencode.json"), "utf8")).toContain(
+      "openrouter/model-compare/price",
+    );
+  });
+
+  it("refuses to create a home-wide project config", async () => {
+    const root = await fixture();
+    const home = path.join(root, "home");
+    const project = path.join(home, "repo");
+    await mkdir(path.join(home, ".git"), { recursive: true });
+    await mkdir(project, { recursive: true });
+    const discovery = await discover(project, {
+      HOME: home,
+      OPENCODE_CONFIG_DIR: path.join(home, ".config", "opencode"),
+    });
+    expect(discovery.info.homeWide).toBe(true);
+    await expect(
+      buildPlan(discovery, [{ type: "builtin", agentID: "plan" }], price, { kind: "project" }),
+    ).rejects.toThrow(/home-wide/);
+  });
+
+  it("skips read-only definitions and already-target rows", async () => {
+    const root = await fixture();
+    const global = path.join(root, "global");
+    const project = path.join(root, "project");
+    await mkdir(path.join(project, ".git"), { recursive: true });
+    await write(path.join(global, "opencode.json"), JSON.stringify({ model: "openrouter/a/b" }));
+    const discovery = await discover(project, {
+      HOME: path.join(root, "home"),
+      OPENCODE_CONFIG_DIR: global,
+    });
+    const plan = await buildPlan(
+      discovery,
+      [{ type: "default", file: path.join(global, "opencode.json"), key: "model" }],
+      parseModelRef("openrouter/a/b"),
+      { kind: "global" },
+    );
+    expect(plan.files).toHaveLength(0);
+    expect(plan.skipped).toHaveLength(1);
+  });
+});
