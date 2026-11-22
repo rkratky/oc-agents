@@ -42,7 +42,8 @@ The CLI prints a table and exits. `--json` implies `--list`, and piping either s
 | ------------- | ------------------------------------------------------------------ |
 | `up` / `down` | Move                                                               |
 | `space`       | Select or deselect                                                 |
-| `a` / `A`     | Select all visible / clear selection                               |
+| `a` / `A`     | Select all in the current group / all listed rows                  |
+| `d` / `D`     | Deselect the current group / all listed rows                       |
 | `enter` / `m` | Choose a model for the selected rows                               |
 | `c`           | Clear the model (revert to the next definition or session default) |
 | `u`           | Undo the most recent apply                                         |
@@ -52,7 +53,7 @@ The CLI prints a table and exits. `--json` implies `--list`, and piping either s
 | `?`           | Help                                                               |
 | `q`           | Quit                                                               |
 
-In a filter field, printable keys go to the filter. In the model picker, `tab` switches between the Balanced, Price, and Quality rankings.
+In a filter field, printable keys go to the filter. In the model picker, `tab` switches between the Balanced, Price, and Quality rankings. When you quit, `oc-agents` prints a summary of every change applied during the session.
 
 ## Options
 

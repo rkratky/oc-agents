@@ -25,6 +25,13 @@ import {
 } from "./sources/opencode.js";
 import { cacheDir, stateDir } from "./util/paths.js";
 
+export type ChangeSummary = {
+  summary: string;
+  model: string;
+  files: string[];
+  at: string;
+};
+
 type Props = {
   location: string;
   offline?: boolean;
@@ -32,6 +39,8 @@ type Props = {
   globalOnly?: boolean;
   refresh?: boolean;
   catalogUrl?: string;
+  onHistoryChange?: (history: ChangeSummary[]) => void;
+  onQuit?: () => void;
 };
 
 type UiRow = {
@@ -81,8 +90,9 @@ export function App(props: Props): React.ReactElement {
   const [target, setTarget] = useState<Target>({ kind: "global" });
   const [customValue, setCustomValue] = useState("");
   const [secrets, setSecrets] = useState<string[]>([]);
+  const [history, setHistory] = useState<ChangeSummary[]>([]);
 
-  const load = async (keepMessage = false) => {
+  const load = async (keepMessage = false, skipApi = false, light = false) => {
     setMessage("Loading...");
     try {
       let nextDiscovery = await discover(props.location);
@@ -100,7 +110,7 @@ export function App(props: Props): React.ReactElement {
         );
       }
       setSecrets(collectSecretValues(nextDiscovery.sources));
-      if (!props.noApi && !props.globalOnly) {
+      if (!props.noApi && !props.globalOnly && !skipApi) {
         const api = await listAgents({
           location: props.location,
           waitMs: 1500,
@@ -120,6 +130,7 @@ export function App(props: Props): React.ReactElement {
       }
       setDiscovery(nextDiscovery);
       setWarnings(nextDiscovery.warnings);
+      if (light) return;
       const modelCatalog = await listModels({
         location: props.location,
         noApi: props.noApi,
@@ -152,6 +163,10 @@ export function App(props: Props): React.ReactElement {
     void load();
   }, []);
 
+  useEffect(() => {
+    props.onHistoryChange?.(history);
+  }, [history]);
+
   const rows = useMemo(
     () => (discovery ? buildRows(discovery, showHidden) : []),
     [discovery, showHidden],
@@ -168,7 +183,9 @@ export function App(props: Props): React.ReactElement {
     [models, catalog, priority],
   );
   const filteredPicker = pickerItems.filter((item) =>
-    item.label.toLowerCase().includes(filter.toLowerCase()),
+    `${item.label} ${item.note ?? ""} ${pickerSource(item)}`
+      .toLowerCase()
+      .includes(filter.toLowerCase()),
   );
 
   const openPicker = () => {
@@ -244,9 +261,19 @@ export function App(props: Props): React.ReactElement {
     }
     try {
       await applyPlan(plan, { stateDir: stateDir() });
+      setHistory((previous) => [
+        ...previous,
+        {
+          summary: plan.summary,
+          model: formatModelRef(plan.model),
+          files: plan.files.map((file) => file.path),
+          at: new Date().toISOString(),
+        },
+      ]);
+      setSelected(new Set());
       setModal(null);
       setPlan(null);
-      await load(true);
+      await load(true, true, true);
       setMessage(`Applied ${plan.files.length} file(s). Press u to undo.`);
     } catch (error) {
       setMessage(`Apply failed: ${(error as Error).message}`);
@@ -260,7 +287,8 @@ export function App(props: Props): React.ReactElement {
         setMessage("Nothing to undo");
         return;
       }
-      await load(true);
+      setHistory((previous) => previous.slice(0, -1));
+      await load(true, true, true);
       setMessage(`Undo restored ${result.restored} file(s), skipped ${result.skipped}`);
     } catch (error) {
       setMessage(`Undo failed: ${(error as Error).message}`);
@@ -368,8 +396,9 @@ export function App(props: Props): React.ReactElement {
       setAgentFilter("");
       return;
     }
-    if (input === "q") {
-      app.exit();
+    if (input === "q" || input === "q\r") {
+      if (props.onQuit) props.onQuit();
+      else app.exit();
       return;
     }
     if (input === "?") {
@@ -385,8 +414,22 @@ export function App(props: Props): React.ReactElement {
       else next.add(current.key);
       setSelected(next);
     } else if (input === "a") {
-      setSelected(new Set(visibleRows.map((row) => row.key)));
+      const group = current?.group;
+      if (group) {
+        const next = new Set(selected);
+        for (const row of visibleRows) if (row.group === group) next.add(row.key);
+        setSelected(next);
+      }
     } else if (input === "A") {
+      setSelected(new Set(visibleRows.map((row) => row.key)));
+    } else if (input === "d") {
+      const group = current?.group;
+      if (group) {
+        const next = new Set(selected);
+        for (const row of visibleRows) if (row.group === group) next.delete(row.key);
+        setSelected(next);
+      }
+    } else if (input === "D") {
       setSelected(new Set());
     } else if (input === "m" || key.return) {
       openPicker();
@@ -422,9 +465,10 @@ export function App(props: Props): React.ReactElement {
   }
 
   const columns = process.stdout.columns ?? 100;
-  const listWidth = Math.max(38, Math.min(72, Math.floor(columns * 0.55)));
-  const detailWidth = Math.max(28, columns - listWidth - 2);
-  const maxRows = Math.max(8, (process.stdout.rows ?? 24) - 9);
+  const contentWidth = Math.max(60, columns - 4);
+  const listWidth = Math.max(36, Math.min(70, Math.floor(contentWidth * 0.55)));
+  const detailWidth = Math.max(26, contentWidth - listWidth - 2);
+  const maxRows = Math.max(8, (process.stdout.rows ?? 24) - 12);
   const start = Math.max(
     0,
     Math.min(cursor - Math.floor(maxRows / 2), visibleRows.length - maxRows),
@@ -432,36 +476,38 @@ export function App(props: Props): React.ReactElement {
   const windowRows = visibleRows.slice(start, start + maxRows);
   return (
     <Box flexDirection="column">
-      <Header discovery={discovery} catalogAge={catalogAge} message={message} />
-      {warnings.slice(0, 3).map((warning) => (
-        <Text key={warning} color="yellow">
-          ! {sanitizeDisplay(warning)}
-        </Text>
-      ))}
-      {agentFilter || filterMode ? (
-        <Text color="cyan">
-          filter: {agentFilter}
-          {filterMode ? " (typing)" : ""}
-        </Text>
-      ) : null}
       {modal === "help" ? (
         <Help />
       ) : (
-        <Box>
-          <Box flexDirection="column" width={listWidth}>
-            <RowList
-              rows={windowRows}
-              cursor={cursor - start}
-              selected={selected}
-              width={listWidth}
-            />
+        <Box borderStyle="round" paddingX={1} flexDirection="column">
+          <Header discovery={discovery} catalogAge={catalogAge} message={message} />
+          {warnings.slice(0, 3).map((warning) => (
+            <Text key={warning} color="yellow">
+              ! {sanitizeDisplay(warning)}
+            </Text>
+          ))}
+          {agentFilter || filterMode ? (
+            <Text color="cyan">
+              filter: {agentFilter}
+              {filterMode ? " (typing)" : ""}
+            </Text>
+          ) : null}
+          <Box>
+            <Box flexDirection="column" width={listWidth}>
+              <RowList
+                rows={windowRows}
+                cursor={cursor - start}
+                selected={selected}
+                width={listWidth}
+              />
+            </Box>
+            <Box flexDirection="column" width={detailWidth} paddingLeft={1}>
+              <Detail row={current} discovery={discovery} width={detailWidth} />
+            </Box>
           </Box>
-          <Box flexDirection="column" width={detailWidth} paddingLeft={1}>
-            <Detail row={current} discovery={discovery} width={detailWidth} />
-          </Box>
+          <Footer selected={selected.size} target={target.kind} columns={columns} />
         </Box>
       )}
-      <Footer selected={selected.size} target={target.kind} />
       {modal === "picker" ? (
         <Picker
           items={filteredPicker}
@@ -478,7 +524,9 @@ export function App(props: Props): React.ReactElement {
         <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
           <Text bold>Custom model id</Text>
           <Text>{customValue || "(provider/model or provider/model#variant)"}</Text>
-          <Text dimColor>enter accept · esc back</Text>
+          <Text dimColor>
+            <Key>enter</Key> accept · <Key>esc</Key> back
+          </Text>
         </Box>
       ) : null}
       {modal === "diff" && plan ? <Diff diff={diff} plan={plan} /> : null}
@@ -559,10 +607,13 @@ function buildPickerItems(
     );
     if (!entry || entry.enabled === false || entry.name?.endsWith("(unavailable)")) continue;
     items.push({
-      label: `Model Compare: ${name}`,
+      label: name,
       section: "alias",
       model: parseModelRef(`openrouter/${id}`),
-      note: models?.source === "cli" ? "unverified (API unavailable)" : entry.name,
+      note:
+        models?.source === "cli"
+          ? "unverified (API unavailable)"
+          : `alias -> ${entry.modelID ?? entry.id}`,
       variants: [],
     });
   }
@@ -588,11 +639,12 @@ function buildPickerItems(
   }
   for (const model of models?.models ?? []) {
     if (!model.enabled) continue;
+    const ref = `${model.providerID}/${model.id}`;
     items.push({
-      label: `${model.providerID}/${model.id}`,
+      label: model.name ?? ref,
       section: "opencode",
-      model: parseModelRef(`${model.providerID}/${model.id}`),
-      note: model.name,
+      model: parseModelRef(ref),
+      note: ref,
       variants: model.variants.map((variant) => variant.id),
     });
   }
@@ -619,7 +671,7 @@ function Header(props: {
 }): React.ReactElement {
   return (
     <Box flexDirection="column" marginBottom={1}>
-      <Text bold>
+      <Text bold wrap="truncate">
         oc-agents 0.1.0 · {sanitizeDisplay(props.discovery.info.location)} · catalog{" "}
         {props.catalogAge}
       </Text>
@@ -635,29 +687,43 @@ function RowList(props: {
   width: number;
 }): React.ReactElement {
   if (props.rows.length === 0) return <Text dimColor>No agents found</Text>;
+  const nameWidth = Math.min(
+    26,
+    Math.max(10, ...props.rows.map((row) => sanitizeDisplay(row.label).length)),
+  );
   let lastGroup = "";
   return (
     <Box flexDirection="column">
       {props.rows.map((row, index) => {
         const group = row.group !== lastGroup ? row.group : "";
         lastGroup = row.group;
-        const checked = props.selected.has(row.key) ? "[x]" : "[ ]";
+        const checked = props.selected.has(row.key);
+        const cursor = index === props.cursor;
+        const name = sanitizeDisplay(row.label);
+        const badges = `${row.hidden ? " H" : ""}${row.disabled ? " D" : ""}`;
+        const model = sanitizeDisplay(row.model ? formatModelRef(row.model) : "inherits default");
         return (
           <Box key={row.key} flexDirection="column">
             {group ? (
-              <Text bold color="cyan">
+              <Text bold color="magenta">
                 {group}
               </Text>
             ) : null}
             <Text
-              color={index === props.cursor ? "green" : undefined}
-              inverse={index === props.cursor}
+              backgroundColor={cursor ? "blue" : undefined}
+              color={cursor ? "white" : undefined}
               wrap="truncate"
             >
-              {index === props.cursor ? ">" : " "} {checked} {sanitizeDisplay(row.label)}
-              {row.hidden ? " (hidden)" : ""}
-              {row.disabled ? " (disabled)" : ""}{" "}
-              {sanitizeDisplay(row.model ? formatModelRef(row.model) : "inherits default")}
+              {cursor ? ">" : " "}{" "}
+              <Text color={cursor ? "white" : checked ? "green" : undefined}>
+                {checked ? "[x]" : "[ ]"}
+              </Text>{" "}
+              <Text bold color={cursor ? "white" : "cyan"}>
+                {(name + badges).padEnd(nameWidth)}
+              </Text>{" "}
+              <Text color={cursor ? "white" : undefined} dimColor={!cursor}>
+                {model}
+              </Text>
             </Text>
           </Box>
         );
@@ -666,29 +732,49 @@ function RowList(props: {
   );
 }
 
+function DetailLine(props: { label: string; value: string; dim?: boolean }): React.ReactElement {
+  return (
+    <Text wrap="truncate" dimColor={props.dim}>
+      <Text bold color="magenta">
+        {props.label}:
+      </Text>{" "}
+      {props.value}
+    </Text>
+  );
+}
+
 function Detail(props: { row?: UiRow; discovery: Discovery; width: number }): React.ReactElement {
   const row = props.row;
   if (!row) return <Text dimColor>No selection</Text>;
   return (
     <Box flexDirection="column">
-      <Text bold wrap="truncate">
-        {row.label}
+      <Text bold color="cyan" wrap="truncate">
+        {sanitizeDisplay(row.label)}
       </Text>
-      <Text wrap="truncate">group: {row.group}</Text>
-      {row.agent ? <Text>mode: {row.agent.mode}</Text> : null}
-      {row.agent?.description ? <Text>description: {row.agent.description}</Text> : null}
-      <Text wrap="truncate">model: {row.model ? formatModelRef(row.model) : "not set"}</Text>
-      <Text wrap="truncate">source: {sanitizeDisplay(row.source ?? "unknown")}</Text>
+      <DetailLine label="group" value={row.group} />
+      {row.agent ? <DetailLine label="mode" value={row.agent.mode} /> : null}
+      {row.agent?.description ? (
+        <DetailLine label="description" value={sanitizeDisplay(row.agent.description)} />
+      ) : null}
+      <DetailLine
+        label="model"
+        value={sanitizeDisplay(row.model ? formatModelRef(row.model) : "not set")}
+      />
+      <DetailLine label="source" value={sanitizeDisplay(row.source ?? "unknown")} dim />
       {row.definitionCount && row.definitionCount > 1 ? (
         <Text color="yellow">{row.definitionCount} definitions; effective one shown</Text>
       ) : null}
       {row.agent && row.agent.definitions.length > 0 ? (
         <Box flexDirection="column" marginTop={1}>
-          <Text bold>Definitions</Text>
+          <Text bold color="magenta">
+            Definitions
+          </Text>
           {row.agent.definitions.map((definition, index) => (
-            <Text key={`${definition.file}:${index}`} dimColor>
-              {definition.file ?? "env content"}:{" "}
-              {definition.model ? formatModelRef(definition.model) : "not set"}
+            <Text key={`${definition.file}:${index}`} wrap="truncate">
+              <Text dimColor>{definition.file ?? "env content"}:</Text>{" "}
+              <Text color="cyan">
+                {definition.model ? formatModelRef(definition.model) : "not set"}
+              </Text>
             </Text>
           ))}
         </Box>
@@ -697,15 +783,49 @@ function Detail(props: { row?: UiRow; discovery: Discovery; width: number }): Re
   );
 }
 
-function Footer(props: { selected: number; target: string }): React.ReactElement {
+function Key(props: { children: React.ReactNode }): React.ReactElement {
   return (
-    <Box marginTop={1}>
-      <Text dimColor>
-        {props.selected} sel · {props.target} · space select · enter/m model · u undo · ? help · q
+    <Text bold color="cyan">
+      {props.children}
+    </Text>
+  );
+}
+
+function Footer(props: { selected: number; target: string; columns: number }): React.ReactElement {
+  const line = (
+    <>
+      {props.selected} sel · {props.target} · <Key>space</Key> select · <Key>a</Key>/<Key>A</Key>{" "}
+      group · <Key>d</Key>/<Key>D</Key> clear · <Key>enter</Key>/<Key>m</Key> model · <Key>u</Key>{" "}
+      undo · <Key>?</Key> help · <Key>q</Key> quit
+    </>
+  );
+  if (props.columns >= 100) {
+    return (
+      <Box marginTop={1}>
+        <Text dimColor wrap="truncate">
+          {line}
+        </Text>
+      </Box>
+    );
+  }
+  return (
+    <Box marginTop={1} flexDirection="column">
+      <Text dimColor wrap="truncate">
+        {props.selected} sel · {props.target} · <Key>space</Key> select · <Key>a</Key>/<Key>A</Key>{" "}
+        group · <Key>d</Key>/<Key>D</Key> clear
+      </Text>
+      <Text dimColor wrap="truncate">
+        <Key>enter</Key>/<Key>m</Key> model · <Key>u</Key> undo · <Key>?</Key> help · <Key>q</Key>{" "}
         quit
       </Text>
     </Box>
   );
+}
+
+function pickerSource(item: PickerItem): string {
+  if (item.section === "opencode") return "OpenCode";
+  if (item.section === "custom") return "Custom";
+  return "Model Compare";
 }
 
 function Picker(props: {
@@ -717,29 +837,63 @@ function Picker(props: {
 }): React.ReactElement {
   const start = Math.max(0, Math.min(props.cursor - 8, props.items.length - 18));
   const visible = props.items.slice(start, start + 18);
+  const labelWidth = Math.min(
+    44,
+    Math.max(
+      22,
+      ...visible.map((item) => {
+        const suffix = item.model.variant ? `#${item.model.variant}` : "";
+        return `${item.label}${suffix}`.length;
+      }),
+    ),
+  );
   return (
     <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
       <Text bold>Choose a model for the selected rows</Text>
-      <Text>filter: {props.filter || "(type to search)"}</Text>
       <Text>
-        priority: <Text bold>{props.priority}</Text> · tab switches · {props.total} models
+        filter: <Text color="cyan">{props.filter || "(type to search)"}</Text>
       </Text>
-      {visible.map((item, index) => {
-        const absolute = start + index;
-        return (
-          <Text key={`${item.section}:${item.label}:${index}`} inverse={absolute === props.cursor}>
-            {item.section === "alias"
-              ? "ALIAS "
-              : item.section === "mc"
-                ? "MC    "
-                : item.section === "custom"
-                  ? "CUSTOM"
-                  : "OC    "}
-            {item.label} {item.model.variant ? `#${item.model.variant}` : ""} {item.note ?? ""}
-          </Text>
-        );
-      })}
-      <Text dimColor>enter choose · esc cancel · type to filter</Text>
+      <Text>
+        priority:{" "}
+        <Text bold color="cyan">
+          {props.priority}
+        </Text>{" "}
+        (<Key>tab</Key> switches) · {props.total} models
+      </Text>
+      <Box flexDirection="column" marginTop={1} marginBottom={1}>
+        <Text bold color="white">
+          {"SOURCE".padEnd(14)} {"MODEL".padEnd(labelWidth)} INFO
+        </Text>
+        {visible.map((item, index) => {
+          const absolute = start + index;
+          const suffix = item.model.variant ? `#${item.model.variant}` : "";
+          const gap = " ".repeat(Math.max(0, labelWidth - item.label.length - suffix.length));
+          return (
+            <Text
+              key={`${item.section}:${item.label}:${index}`}
+              backgroundColor={absolute === props.cursor ? "blue" : undefined}
+              color={absolute === props.cursor ? "white" : undefined}
+            >
+              <Text color={absolute === props.cursor ? "white" : "magenta"}>
+                {pickerSource(item).padEnd(14)}
+              </Text>{" "}
+              <Text bold color={absolute === props.cursor ? "white" : "cyan"}>
+                {item.label}
+              </Text>
+              {suffix ? (
+                <Text bold color="yellow">
+                  {suffix}
+                </Text>
+              ) : null}
+              <Text>{gap}</Text>{" "}
+              <Text color={absolute === props.cursor ? "white" : "gray"}>{item.note ?? ""}</Text>
+            </Text>
+          );
+        })}
+      </Box>
+      <Text dimColor>
+        <Key>enter</Key> choose · <Key>esc</Key> cancel · type to filter
+      </Text>
     </Box>
   );
 }
@@ -757,7 +911,9 @@ function Variant(props: {
           {variant || "model default"}
         </Text>
       ))}
-      <Text dimColor>enter choose · esc cancel</Text>
+      <Text dimColor>
+        <Key>enter</Key> choose · <Key>esc</Key> cancel
+      </Text>
     </Box>
   );
 }
@@ -788,21 +944,47 @@ function Diff(props: { diff: string; plan: EditPlan }): React.ReactElement {
           {line}
         </Text>
       ))}
-      <Text dimColor>enter/y apply · esc/n cancel</Text>
+      <Box marginTop={1}>
+        <Text dimColor>
+          <Key>enter</Key>/<Key>y</Key> apply · <Key>esc</Key>/<Key>n</Key> cancel
+        </Text>
+      </Box>
     </Box>
   );
 }
 
 function Help(): React.ReactElement {
+  const entries: Array<[string, string]> = [
+    ["up / down", "move"],
+    ["space", "select or deselect"],
+    ["a", "select all agents in the current group"],
+    ["A", "select all listed agents"],
+    ["d", "deselect all agents in the current group"],
+    ["D", "deselect all listed agents"],
+    ["enter / m", "choose a model for the selected rows"],
+    ["c", "clear the model assignment"],
+    ["u", "undo the most recent apply"],
+    ["/", "filter agents"],
+    ["g / p", "send new entries to Global / Project"],
+    ["h", "show or hide hidden agents"],
+    ["r", "reload files and the OpenCode API"],
+    ["?", "show this help"],
+    ["q", "quit"],
+    ["esc", "close this help"],
+  ];
   return (
     <Box flexDirection="column" borderStyle="round" paddingX={1}>
-      <Text bold>Keys</Text>
-      <Text>↑/↓ move · space select · a select all · A clear</Text>
-      <Text>enter/m model picker · c clear model · u undo</Text>
-      <Text>/ filter agents · g global target · p project target</Text>
-      <Text>h hidden · r reload</Text>
-      <Text>? help · q quit</Text>
-      <Text dimColor>esc closes this help</Text>
+      <Text bold color="cyan">
+        Keys
+      </Text>
+      {entries.map(([key, description]) => (
+        <Text key={key}>
+          <Text bold color="cyan">
+            {key.padEnd(12)}
+          </Text>{" "}
+          {description}
+        </Text>
+      ))}
     </Box>
   );
 }

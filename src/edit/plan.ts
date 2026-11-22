@@ -127,7 +127,10 @@ export async function buildPlan(
   }
 
   return {
-    summary: `Set ${rows.length - skipped.length} row(s) to ${formatModelRef(model)}`,
+    summary:
+      actionKind === "clear"
+        ? `Clear model from ${rows.length - skipped.length} row(s)`
+        : `Set ${rows.length - skipped.length} row(s) to ${formatModelRef(model)}`,
     model,
     files: [...byFile.values()],
     warnings,

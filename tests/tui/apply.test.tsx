@@ -4,7 +4,7 @@ import path from "node:path";
 import { render } from "ink-testing-library";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { App } from "../../src/app.js";
+import { App, type ChangeSummary } from "../../src/app.js";
 
 const dirs: string[] = [];
 async function fixture(): Promise<{ root: string; project: string; global: string }> {
@@ -36,10 +36,19 @@ describe("TUI apply flow", () => {
     const { root, project, global } = await fixture();
     vi.stubEnv("OPENCODE_CONFIG_DIR", global);
     vi.stubEnv("XDG_STATE_HOME", path.join(root, "state"));
-    const app = render(React.createElement(App, { location: project, noApi: true, offline: true }));
+    const history: ChangeSummary[] = [];
+    const app = render(
+      React.createElement(App, {
+        location: project,
+        noApi: true,
+        offline: true,
+        onHistoryChange: (next) => history.splice(0, history.length, ...next),
+      }),
+    );
     await vi.waitFor(() => expect(strip(app.lastFrame())).toContain("Default model"), {
       timeout: 5000,
     });
+    app.stdin.write(" ");
     app.stdin.write("m");
     await vi.waitFor(() => expect(strip(app.lastFrame())).toContain("Choose a model"), {
       timeout: 3000,
@@ -68,6 +77,13 @@ describe("TUI apply flow", () => {
         ),
       { timeout: 5000 },
     );
+    expect(strip(app.lastFrame())).toContain("0 sel");
+    await vi.waitFor(
+      () => expect(strip(app.lastFrame())).toContain("openrouter/model-compare/balanced"),
+      { timeout: 5000 },
+    );
+    expect(history).toHaveLength(1);
+    expect(history[0]?.summary).toContain("Set 1 row");
     app.stdin.write("u");
     await vi.waitFor(
       async () =>
@@ -76,6 +92,7 @@ describe("TUI apply flow", () => {
         ),
       { timeout: 5000 },
     );
+    expect(history).toHaveLength(0);
     app.unmount();
   });
 });

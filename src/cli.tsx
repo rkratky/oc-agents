@@ -1,8 +1,9 @@
 import { Command } from "commander";
 import { render } from "ink";
 import React from "react";
-import { App } from "./app.js";
+import { App, type ChangeSummary } from "./app.js";
 import { listCommand, toJson, toTable } from "./cli/list.js";
+import { printSummary } from "./cli/summary.js";
 
 const program = new Command()
   .name("oc-agents")
@@ -48,7 +49,17 @@ const program = new Command()
     if (options.refresh) {
       // The TUI refreshes the catalog on load when --refresh is set.
     }
-    render(
+    const history: ChangeSummary[] = [];
+    let instance: ReturnType<typeof render> | undefined;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      instance?.unmount();
+      printSummary(history);
+      process.exit(0);
+    };
+    instance = render(
       React.createElement(App, {
         location,
         offline: Boolean(options.offline),
@@ -56,8 +67,14 @@ const program = new Command()
         globalOnly: Boolean(options.globalOnly),
         refresh: Boolean(options.refresh),
         catalogUrl: options.catalogUrl,
+        onHistoryChange: (next) => {
+          history.splice(0, history.length, ...next);
+        },
+        onQuit: finish,
       }),
     );
+    await instance.waitUntilExit();
+    finish();
   });
 
 program.parseAsync(process.argv).catch((error) => {
