@@ -135,17 +135,17 @@ export async function undoLast(
   stateDir: string,
 ): Promise<{ restored: number; skipped: number } | null> {
   await mkdir(path.join(stateDir, "undo"), { recursive: true, mode: 0o700 });
-  const entries = await readdir(path.join(stateDir, "undo"));
-  const journals = entries
-    .filter((name) => name.endsWith(".json"))
-    .sort()
-    .reverse();
-  for (const name of journals) {
-    const file = path.join(stateDir, "undo", name);
-    const journal = JSON.parse(await readFile(file, "utf8")) as Journal;
-    if (journal.status !== "applied") continue;
-    const lock = await acquireLock(stateDir);
-    try {
+  const lock = await acquireLock(stateDir);
+  try {
+    const entries = await readdir(path.join(stateDir, "undo"));
+    const journals = entries
+      .filter((name) => name.endsWith(".json"))
+      .sort()
+      .reverse();
+    for (const name of journals) {
+      const file = path.join(stateDir, "undo", name);
+      const journal = JSON.parse(await readFile(file, "utf8")) as Journal;
+      if (journal.status !== "applied") continue;
       let restored = 0;
       let skipped = 0;
       for (const entry of journal.files) {
@@ -178,11 +178,11 @@ export async function undoLast(
       journal.status = "undone";
       await writeJournal(stateDir, journal);
       return { restored, skipped };
-    } finally {
-      await lock.release();
     }
+    return null;
+  } finally {
+    await lock.release();
   }
-  return null;
 }
 
 async function buildJournal(plan: EditPlan, stateDir: string): Promise<Journal> {

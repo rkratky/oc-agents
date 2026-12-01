@@ -3,7 +3,7 @@ import path from "node:path";
 import { createTwoFilesPatch } from "diff";
 import { Box, Text, useApp, useInput } from "ink";
 import type React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   type AgentState,
   type Discovery,
@@ -64,6 +64,11 @@ type PickerItem = {
   variants: string[];
 };
 
+type PendingPlan = {
+  plan: EditPlan;
+  keys: string[];
+};
+
 type Modal = "picker" | "variant" | "diff" | "help" | "custom" | null;
 
 export function App(props: Props): React.ReactElement {
@@ -74,6 +79,7 @@ export function App(props: Props): React.ReactElement {
   const [catalogAge, setCatalogAge] = useState<string>("");
   const [cursor, setCursor] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [changedBatches, setChangedBatches] = useState<string[][]>([]);
   const [modal, setModal] = useState<Modal>(null);
   const [filter, setFilter] = useState("");
   const [agentFilter, setAgentFilter] = useState("");
@@ -82,7 +88,7 @@ export function App(props: Props): React.ReactElement {
   const [priority, setPriority] = useState<Priority>("balanced");
   const [pending, setPending] = useState<{ model: ModelRef; variants: string[] } | null>(null);
   const [variantCursor, setVariantCursor] = useState(0);
-  const [plan, setPlan] = useState<EditPlan | null>(null);
+  const [pendingPlan, setPendingPlan] = useState<PendingPlan | null>(null);
   const [diff, setDiff] = useState("");
   const [message, setMessage] = useState("Loading...");
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -91,11 +97,15 @@ export function App(props: Props): React.ReactElement {
   const [customValue, setCustomValue] = useState("");
   const [secrets, setSecrets] = useState<string[]>([]);
   const [history, setHistory] = useState<ChangeSummary[]>([]);
+  const mutationInFlightRef = useRef(false);
+  const loadSeqRef = useRef(0);
 
   const load = async (keepMessage = false, skipApi = false, light = false) => {
+    const seq = ++loadSeqRef.current;
     setMessage("Loading...");
     try {
       let nextDiscovery = await discover(props.location);
+      if (seq !== loadSeqRef.current) return;
       if (props.globalOnly) nextDiscovery = filterGlobalOnly(nextDiscovery);
       if (process.env.OC_AGENTS_DEBUG) {
         await mkdir(stateDir(), { recursive: true, mode: 0o700 });
@@ -108,6 +118,7 @@ export function App(props: Props): React.ReactElement {
             sources: nextDiscovery.sources.map((source) => source.path),
           }) + "\n",
         );
+        if (seq !== loadSeqRef.current) return;
       }
       setSecrets(collectSecretValues(nextDiscovery.sources));
       if (!props.noApi && !props.globalOnly && !skipApi) {
@@ -126,6 +137,7 @@ export function App(props: Props): React.ReactElement {
             });
           },
         });
+        if (seq !== loadSeqRef.current) return;
         nextDiscovery = mergeApiAgents(nextDiscovery, api.agents, api.approximate);
       }
       setDiscovery(nextDiscovery);
@@ -135,6 +147,7 @@ export function App(props: Props): React.ReactElement {
         location: props.location,
         noApi: props.noApi,
       });
+      if (seq !== loadSeqRef.current) return;
       setModels(modelCatalog);
       try {
         const result = await fetchCatalog({
@@ -143,18 +156,22 @@ export function App(props: Props): React.ReactElement {
           refresh: props.refresh,
           url: props.catalogUrl,
         });
+        if (seq !== loadSeqRef.current) return;
         setCatalog(result.catalog);
         const age = Math.round((Date.now() - result.fetchedAt) / 60000);
         setCatalogAge(age < 60 ? `${age}m old` : `${Math.round(age / 60)}h old`);
         if (result.warning) setMessage(result.warning);
       } catch (error) {
+        if (seq !== loadSeqRef.current) return;
         setCatalog(null);
         setCatalogAge("unavailable");
         setMessage(`Model Compare unavailable: ${(error as Error).message}`);
       }
+      if (seq !== loadSeqRef.current) return;
       if (modelCatalog.warning) setMessage(modelCatalog.warning);
       if (!keepMessage) setMessage("");
     } catch (error) {
+      if (seq !== loadSeqRef.current) return;
       setMessage(`Error: ${(error as Error).message}`);
     }
   };
@@ -173,6 +190,7 @@ export function App(props: Props): React.ReactElement {
   );
   const visibleRows = rows.filter((row) => rowMatches(row, agentFilter));
   const current = visibleRows[Math.min(cursor, Math.max(0, visibleRows.length - 1))];
+  const changed = useMemo(() => new Set(changedBatches.flat()), [changedBatches]);
 
   useEffect(() => {
     if (cursor >= visibleRows.length) setCursor(Math.max(0, visibleRows.length - 1));
@@ -189,6 +207,7 @@ export function App(props: Props): React.ReactElement {
   );
 
   const openPicker = () => {
+    if (mutationInFlightRef.current) return;
     const rowsToUse =
       selected.size > 0 ? rows.filter((row) => selected.has(row.key)) : current ? [current] : [];
     if (rowsToUse.length === 0) {
@@ -202,6 +221,7 @@ export function App(props: Props): React.ReactElement {
   };
 
   const chooseModel = async (item: PickerItem) => {
+    if (mutationInFlightRef.current) return;
     if (item.section === "custom") {
       setCustomValue("");
       setModal("custom");
@@ -221,9 +241,10 @@ export function App(props: Props): React.ReactElement {
   };
 
   const preview = async (model: ModelRef, actionKind: "set" | "clear" = "set") => {
-    if (!discovery) return;
+    if (!discovery || mutationInFlightRef.current) return;
     const rowsToUse =
       selected.size > 0 ? rows.filter((row) => selected.has(row.key)) : current ? [current] : [];
+    mutationInFlightRef.current = true;
     try {
       const next = await buildPlan(
         discovery,
@@ -237,13 +258,22 @@ export function App(props: Props): React.ReactElement {
           context: 3,
         }),
       );
-      setPlan(next);
+      const changedRefs = new Set(
+        next.files
+          .filter((file) => file.created || file.before !== file.after)
+          .flatMap((file) => file.changes)
+          .map((change) => refKey(change.row)),
+      );
+      setPendingPlan({ plan: next, keys: [...changedRefs] });
       setDiff(redactText(diffs.join("\n"), secrets));
       setModal("diff");
       setMessage("");
     } catch (error) {
       setModal(null);
+      setPendingPlan(null);
       setMessage(`Cannot plan: ${(error as Error).message}`);
+    } finally {
+      mutationInFlightRef.current = false;
     }
   };
 
@@ -252,35 +282,42 @@ export function App(props: Props): React.ReactElement {
   };
 
   const apply = async () => {
-    if (!plan) return;
-    if (plan.files.length === 0) {
+    if (!pendingPlan || mutationInFlightRef.current) return;
+    const currentPlan = pendingPlan;
+    if (currentPlan.plan.files.length === 0) {
       setModal(null);
-      setPlan(null);
+      setPendingPlan(null);
       setMessage("No changes");
       return;
     }
+    mutationInFlightRef.current = true;
     try {
-      await applyPlan(plan, { stateDir: stateDir() });
+      await applyPlan(currentPlan.plan, { stateDir: stateDir() });
+      setChangedBatches((previous) => [...previous, currentPlan.keys]);
       setHistory((previous) => [
         ...previous,
         {
-          summary: plan.summary,
-          model: formatModelRef(plan.model),
-          files: plan.files.map((file) => file.path),
+          summary: currentPlan.plan.summary,
+          model: formatModelRef(currentPlan.plan.model),
+          files: currentPlan.plan.files.map((file) => file.path),
           at: new Date().toISOString(),
         },
       ]);
       setSelected(new Set());
       setModal(null);
-      setPlan(null);
+      setPendingPlan(null);
       await load(true, true, true);
-      setMessage(`Applied ${plan.files.length} file(s). Press u to undo.`);
+      setMessage(`Applied ${currentPlan.plan.files.length} file(s). Press u to undo.`);
     } catch (error) {
       setMessage(`Apply failed: ${(error as Error).message}`);
+    } finally {
+      mutationInFlightRef.current = false;
     }
   };
 
   const undo = async () => {
+    if (mutationInFlightRef.current) return;
+    mutationInFlightRef.current = true;
     try {
       const result = await undoLast(stateDir());
       if (!result) {
@@ -288,19 +325,33 @@ export function App(props: Props): React.ReactElement {
         return;
       }
       setHistory((previous) => previous.slice(0, -1));
+      setChangedBatches((previous) => previous.slice(0, -1));
       await load(true, true, true);
       setMessage(`Undo restored ${result.restored} file(s), skipped ${result.skipped}`);
     } catch (error) {
       setMessage(`Undo failed: ${(error as Error).message}`);
+    } finally {
+      mutationInFlightRef.current = false;
+    }
+  };
+
+  const reload = async () => {
+    if (mutationInFlightRef.current) return;
+    mutationInFlightRef.current = true;
+    try {
+      await load();
+    } finally {
+      mutationInFlightRef.current = false;
     }
   };
 
   useInput((input, key) => {
     if (modal === "diff") {
+      if (mutationInFlightRef.current) return;
       if (key.return || input === "y") void apply();
       else if (key.escape || input === "n") {
         setModal(null);
-        setPlan(null);
+        setPendingPlan(null);
       }
       return;
     }
@@ -309,7 +360,7 @@ export function App(props: Props): React.ReactElement {
       return;
     }
     if (modal === "variant") {
-      if (!pending) return;
+      if (!pending || mutationInFlightRef.current) return;
       if (key.upArrow) setVariantCursor((value) => Math.max(0, value - 1));
       else if (key.downArrow)
         setVariantCursor((value) => Math.min(pending.variants.length - 1, value + 1));
@@ -323,6 +374,7 @@ export function App(props: Props): React.ReactElement {
       return;
     }
     if (modal === "custom") {
+      if (mutationInFlightRef.current) return;
       if (key.escape) {
         setModal("picker");
         return;
@@ -345,6 +397,7 @@ export function App(props: Props): React.ReactElement {
       return;
     }
     if (modal === "picker") {
+      if (mutationInFlightRef.current) return;
       if (key.escape) {
         setModal(null);
         setFilter("");
@@ -434,14 +487,16 @@ export function App(props: Props): React.ReactElement {
     } else if (input === "m" || key.return) {
       openPicker();
     } else if (input === "c") {
-      if (!discovery || !current) return;
+      if (!discovery || !current || mutationInFlightRef.current) return;
       void preview({ form: "unknown", providerID: "", modelID: "", raw: "" }, "clear");
     } else if (input === "u") {
       void undo();
     } else if (input === "g") {
+      if (mutationInFlightRef.current) return;
       setTarget({ kind: "global" });
       setMessage("New entries: Global");
     } else if (input === "p") {
+      if (mutationInFlightRef.current) return;
       if (!discovery?.info.projectRoot || discovery.projectDisabled || discovery.info.homeWide) {
         setMessage("Project target unavailable");
       } else {
@@ -451,7 +506,7 @@ export function App(props: Props): React.ReactElement {
     } else if (input === "h") {
       setShowHidden((value) => !value);
     } else if (input === "r") {
-      void load();
+      void reload();
     }
   });
 
@@ -498,6 +553,7 @@ export function App(props: Props): React.ReactElement {
                 rows={windowRows}
                 cursor={cursor - start}
                 selected={selected}
+                changed={changed}
                 width={listWidth}
               />
             </Box>
@@ -529,7 +585,7 @@ export function App(props: Props): React.ReactElement {
           </Text>
         </Box>
       ) : null}
-      {modal === "diff" && plan ? <Diff diff={diff} plan={plan} /> : null}
+      {modal === "diff" && pendingPlan ? <Diff diff={diff} plan={pendingPlan.plan} /> : null}
     </Box>
   );
 }
@@ -657,6 +713,12 @@ function buildPickerItems(
   return items;
 }
 
+function refKey(row: RowRef): string {
+  if (row.type === "default") return `default:${row.key}:${row.file ?? ""}`;
+  if (row.type === "builtin") return `builtin:${row.agentID}`;
+  return `definition:${row.file ?? ""}:${row.agentID}`;
+}
+
 function rowMatches(row: UiRow, filter: string): boolean {
   if (!filter) return true;
   const value =
@@ -684,6 +746,7 @@ function RowList(props: {
   rows: UiRow[];
   cursor: number;
   selected: Set<string>;
+  changed: Set<string>;
   width: number;
 }): React.ReactElement {
   if (props.rows.length === 0) return <Text dimColor>No agents found</Text>;
@@ -698,6 +761,7 @@ function RowList(props: {
         const group = row.group !== lastGroup ? row.group : "";
         lastGroup = row.group;
         const checked = props.selected.has(row.key);
+        const isChanged = !checked && props.changed.has(refKey(row.row));
         const cursor = index === props.cursor;
         const name = sanitizeDisplay(row.label);
         const badges = `${row.hidden ? " H" : ""}${row.disabled ? " D" : ""}`;
@@ -715,8 +779,8 @@ function RowList(props: {
               wrap="truncate"
             >
               {cursor ? ">" : " "}{" "}
-              <Text color={cursor ? "white" : checked ? "green" : undefined}>
-                {checked ? "[x]" : "[ ]"}
+              <Text color={cursor ? "white" : checked || isChanged ? "green" : undefined}>
+                {checked ? "[x]" : isChanged ? "[✓]" : "[ ]"}
               </Text>{" "}
               <Text bold color={cursor ? "white" : "cyan"}>
                 {(name + badges).padEnd(nameWidth)}
@@ -985,6 +1049,9 @@ function Help(): React.ReactElement {
           {description}
         </Text>
       ))}
+      <Text dimColor>
+        <Text color="green">[✓]</Text> changed this run · <Text color="green">[x]</Text> selected
+      </Text>
     </Box>
   );
 }

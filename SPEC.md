@@ -993,7 +993,7 @@ Group order:
 
 A row shows:
 
-- Selection checkbox.
+- Selection checkbox: `[x]` selected, `[✓]` changed during the current run, `[ ]` untouched.
 - Agent ID (or default key, or built-in name).
 - Mode badge (`primary`, `subagent`, `all`).
 - Effective model, truncated; "inherits default" when none.

@@ -70,6 +70,7 @@ export async function buildPlan(
         definition.agentID,
       );
       if (edit) byFile.set(definition.file, edit);
+      else skipped.push(row);
       continue;
     }
 
@@ -99,6 +100,7 @@ export async function buildPlan(
         row.key,
       );
       if (edit) byFile.set(current.file, edit);
+      else skipped.push(row);
       continue;
     }
 
@@ -123,6 +125,7 @@ export async function buildPlan(
         row.agentID,
       );
       if (edit) byFile.set(file, edit);
+      else skipped.push(row);
     }
   }
 
@@ -200,6 +203,7 @@ async function fileEditFor(
   } else {
     return null;
   }
+  if (after === input) return null;
   if (existing) {
     existing.after = after;
     existing.afterSha256 = sha256(after);

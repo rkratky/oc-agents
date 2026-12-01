@@ -126,4 +126,88 @@ describe("buildPlan", () => {
     expect(plan.files).toHaveLength(0);
     expect(plan.skipped).toHaveLength(1);
   });
+
+  it("skips clearing a built-in absent from the target file", async () => {
+    const root = await fixture();
+    const global = path.join(root, "global");
+    const project = path.join(root, "project");
+    await mkdir(path.join(project, ".git"), { recursive: true });
+    await write(
+      path.join(global, "opencode.json"),
+      JSON.stringify({
+        small_model: "openrouter/a/small",
+        agents: { build: { model: "openrouter/a/build" } },
+      }),
+    );
+    const discovery = await discover(project, {
+      HOME: path.join(root, "home"),
+      OPENCODE_CONFIG_DIR: global,
+    });
+    const titlePlan = await buildPlan(
+      discovery,
+      [{ type: "builtin", agentID: "title" }],
+      { form: "unknown", providerID: "", modelID: "", raw: "" },
+      { kind: "global" },
+      "clear",
+    );
+    expect(titlePlan.files).toHaveLength(0);
+    expect(titlePlan.skipped).toHaveLength(1);
+    expect(titlePlan.summary).toBe("Clear model from 0 row(s)");
+
+    const mixedPlan = await buildPlan(
+      discovery,
+      [
+        { type: "default", file: path.join(global, "opencode.json"), key: "small_model" },
+        { type: "builtin", agentID: "title" },
+      ],
+      { form: "unknown", providerID: "", modelID: "", raw: "" },
+      { kind: "global" },
+      "clear",
+    );
+    expect(mixedPlan.files).toHaveLength(1);
+    expect(mixedPlan.files[0]?.changes).toHaveLength(1);
+    expect(mixedPlan.files[0]?.changes[0]?.row).toEqual({
+      type: "default",
+      file: path.join(global, "opencode.json"),
+      key: "small_model",
+    });
+    expect(mixedPlan.skipped).toHaveLength(1);
+    expect(mixedPlan.summary).toBe("Clear model from 1 row(s)");
+
+    const projectClearPlan = await buildPlan(
+      discovery,
+      [{ type: "builtin", agentID: "build" }],
+      { form: "unknown", providerID: "", modelID: "", raw: "" },
+      { kind: "project" },
+      "clear",
+    );
+    expect(projectClearPlan.files).toHaveLength(0);
+    expect(projectClearPlan.skipped).toHaveLength(1);
+  });
+
+  it("skips setting an object-form Markdown model to the equivalent string form", async () => {
+    const root = await fixture();
+    const global = path.join(root, "global");
+    const project = path.join(root, "project");
+    await mkdir(path.join(project, ".git"), { recursive: true });
+    await write(
+      path.join(global, "agents", "builder.md"),
+      "---\nmodel:\n  providerID: openrouter\n  model: model-compare/price\n---\nBody\n",
+    );
+    const discovery = await discover(project, {
+      HOME: path.join(root, "home"),
+      OPENCODE_CONFIG_DIR: global,
+    });
+    const builderDef = discovery.definitions.find((definition) => definition.agentID === "builder");
+    expect(builderDef?.file).toBeTruthy();
+    const plan = await buildPlan(
+      discovery,
+      [{ type: "definition", file: builderDef!.file!, agentID: "builder" }],
+      price,
+      { kind: "global" },
+    );
+    expect(plan.files).toHaveLength(0);
+    expect(plan.skipped).toHaveLength(1);
+    expect(plan.summary).toBe("Set 0 row(s) to openrouter/model-compare/price");
+  });
 });

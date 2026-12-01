@@ -150,4 +150,34 @@ describe("applyPlan/undoLast", () => {
     await expect(acquireLock(root)).rejects.toThrow(/lock/);
     await lock.release();
   });
+
+  it("acquires the lock before scanning undo journals", async () => {
+    const root = await tmp();
+    const state = path.join(root, "state");
+    await mkdir(path.join(state, "undo"), { recursive: true });
+
+    const lock = await acquireLock(state);
+    await expect(undoLast(state)).rejects.toThrow(/lock/);
+    await lock.release();
+
+    const file = path.join(root, "builder.md");
+    const v1 = "---\nmodel: openrouter/old/one\n---\n";
+    const v2 = "---\nmodel: openrouter/old/two\n---\n";
+    const v3 = "---\nmodel: openrouter/old/three\n---\n";
+    await writeFile(file, v1);
+    await applyPlan(plan([fileEdit(file, v1, v2)]), { stateDir: state });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await applyPlan(plan([fileEdit(file, v2, v3)]), { stateDir: state });
+
+    const results = await Promise.allSettled([undoLast(state), undoLast(state)]);
+    const fulfilled = results.filter(
+      (result): result is PromiseFulfilledResult<{ restored: number; skipped: number } | null> =>
+        result.status === "fulfilled",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(fulfilled[0]?.value).toEqual({ restored: 1, skipped: 0 });
+    expect(await readFile(file, "utf8")).toBe(v2);
+    expect(await undoLast(state)).toEqual({ restored: 1, skipped: 0 });
+    expect(await readFile(file, "utf8")).toBe(v1);
+  });
 });

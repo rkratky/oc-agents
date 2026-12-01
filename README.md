@@ -53,7 +53,7 @@ The CLI prints a table and exits. `--json` implies `--list`, and piping either s
 | `?`           | Help                                                               |
 | `q`           | Quit                                                               |
 
-In a filter field, printable keys go to the filter. In the model picker, `tab` switches between the Balanced, Price, and Quality rankings. When you quit, `oc-agents` prints a summary of every change applied during the session.
+In a filter field, printable keys go to the filter. In the model picker, `tab` switches between the Balanced, Price, and Quality rankings. Rows whose model was changed during the current run keep a check mark: `[✓]` means changed, `[x]` means selected for the next change, and `[ ]` means untouched. The marks reset when you restart `oc-agents`. When you quit, `oc-agents` prints a summary of every change applied during the session.
 
 ## Options
 
