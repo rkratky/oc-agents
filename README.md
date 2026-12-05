@@ -6,15 +6,19 @@ It requires Node.js 22 or newer and OpenCode 2.x. The Model Compare section uses
 
 ## Install
 
-```sh
-npm install -g oc-agents
-```
-
-Or run it without a global installation:
+`oc-agents` is not published to npm. Install it from a clone:
 
 ```sh
-npx oc-agents
+git clone https://github.com/rkratky/oc-agents.git
+cd oc-agents
+npm install
+npm run build
+npm link
 ```
+
+`npm link` puts `oc-agents` on your `PATH`. If you would rather not link, run the built CLI with `node dist/cli.js`, or install the clone globally with `npm install -g .`.
+
+To update, pull the repository and run `npm install && npm run build` again.
 
 ## Quick start
 
