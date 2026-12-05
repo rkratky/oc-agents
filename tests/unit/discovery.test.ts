@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,7 +6,7 @@ import { discover, mergeApiAgents } from "../../src/discovery/sources.js";
 
 const dirs: string[] = [];
 async function fixture(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "oc-agents-"));
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "oc-agents-")));
   dirs.push(dir);
   return dir;
 }

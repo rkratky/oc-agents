@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,7 @@ import { parseModelRef } from "../../src/model/ref.js";
 
 const dirs: string[] = [];
 async function fixture(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "oc-agents-plan-"));
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "oc-agents-plan-")));
   dirs.push(dir);
   return dir;
 }
