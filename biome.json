@@ -1,7 +1,7 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.8/schema.json",
   "files": {
-    "includes": ["**", "!dist", "!node_modules", "!coverage", "!SPEC.md"]
+    "includes": ["**", "!dist", "!node_modules", "!coverage", "!SPEC.md", "!docs/superpowers"]
   },
   "formatter": {
     "indentStyle": "space",

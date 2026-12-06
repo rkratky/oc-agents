@@ -4,6 +4,7 @@ import React from "react";
 import { App, type ChangeSummary } from "./app.js";
 import { listCommand, toJson, toTable } from "./cli/list.js";
 import { printSummary } from "./cli/summary.js";
+import { resolveTheme, ThemeContext } from "./theme.js";
 
 const program = new Command()
   .name("oc-agents")
@@ -17,10 +18,15 @@ const program = new Command()
   .option("-n, --no-api", "skip /api/* and use file-only values")
   .option("-r, --refresh", "force a Model Compare catalog refresh")
   .option("--catalog-url <url>", "override the Model Compare catalog URL")
+  .option("--theme <mode>", "terminal theme: auto, dark, or light", "auto")
   .option("--no-color", "disable ANSI color")
   .option("--debug", "write diagnostics to the state directory")
   .action(async (options) => {
-    if (options.color === false) process.env.NO_COLOR = "1";
+    const themeMode = String(options.theme ?? "auto");
+    if (!["auto", "dark", "light"].includes(themeMode)) {
+      program.error(`invalid theme: ${themeMode} (expected auto, dark, or light)`);
+      return;
+    }
     if (options.debug) process.env.OC_AGENTS_DEBUG = "1";
     const location = String(options.project ?? process.cwd());
     const wantsJson = Boolean(options.json);
@@ -49,6 +55,11 @@ const program = new Command()
     if (options.refresh) {
       // The TUI refreshes the catalog on load when --refresh is set.
     }
+    const theme = await resolveTheme({
+      theme: themeMode,
+      noColor: options.color === false,
+      depth: process.stdout.getColorDepth(),
+    });
     const history: ChangeSummary[] = [];
     let instance: ReturnType<typeof render> | undefined;
     let finished = false;
@@ -56,22 +67,26 @@ const program = new Command()
       if (finished) return;
       finished = true;
       instance?.unmount();
-      printSummary(history);
+      printSummary(history, theme.palette, theme.depth);
       process.exit(0);
     };
     instance = render(
-      React.createElement(App, {
-        location,
-        offline: Boolean(options.offline),
-        noApi: options.api === false,
-        globalOnly: Boolean(options.globalOnly),
-        refresh: Boolean(options.refresh),
-        catalogUrl: options.catalogUrl,
-        onHistoryChange: (next) => {
-          history.splice(0, history.length, ...next);
-        },
-        onQuit: finish,
-      }),
+      React.createElement(
+        ThemeContext.Provider,
+        { value: theme },
+        React.createElement(App, {
+          location,
+          offline: Boolean(options.offline),
+          noApi: options.api === false,
+          globalOnly: Boolean(options.globalOnly),
+          refresh: Boolean(options.refresh),
+          catalogUrl: options.catalogUrl,
+          onHistoryChange: (next) => {
+            history.splice(0, history.length, ...next);
+          },
+          onQuit: finish,
+        }),
+      ),
     );
     await instance.waitUntilExit();
     finish();

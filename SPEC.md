@@ -1146,6 +1146,7 @@ oc-agents -h                        # help
 | `-n, --no-api`        | Skip `/api/*`; use `opencode models` and file-only effective values.                                      |
 | `-r, --refresh`       | Force a catalog refresh. Ignored with `--list`.                                                           |
 | `--catalog-url <url>` | Override the catalog URL (HTTPS or localhost).                                                            |
+| `--theme <mode>`      | Terminal theme: `auto` (OSC 11 query), `dark`, or `light`.                                                |
 | `--no-color`          | Disable ANSI color.                                                                                       |
 | `--debug`             | Write a debug log to the state dir; show its path in the UI.                                              |
 | `-l, --list`          | Print a table and exit.                                                                                   |
@@ -1189,6 +1190,7 @@ Behavior:
   diagnostics; stdout is a single JSON document with no banner text.
 - Color precedence is `--no-color` > `NO_COLOR` > `FORCE_COLOR` > TTY detection. There
   is no pager. `--json` never emits ANSI color, even when `FORCE_COLOR=1`.
+- Theme precedence is `--theme` > `OC_THEME` > OSC 11 > `COLORFGBG` > monochrome.
 - `--catalog-url` is subject to the same HTTPS/redirect rules as the default catalog
   URL (§8.1).
 - Exit codes: `0` success, `1` runtime error, `2` usage error, `130` interrupted.
@@ -1676,7 +1678,11 @@ permissions tight or using OpenCode's `{env:...}`/`{file:...}` substitution.
   `--no-color` > `NO_COLOR` > `FORCE_COLOR` > TTY detection. `FORCE_COLOR=0` means no
   color.
 - Do not rely on color alone: badges use text (`shadowed`, `MC`, `unavailable`).
-- Use the terminal's default background; avoid hard-coded dark/light assumptions.
+- Detect the terminal background with an OSC 11 query and use the shared dark
+  or light palette (`--theme`, `OC_THEME`). If the query fails or the palette
+  falls below 4.5:1 on the reported background, use monochrome attributes and
+  reverse video instead; never assume dark. Terminals with fewer than 256
+  colors always get the monochrome fallback.
 - Restore the terminal on exit and on SIGINT/SIGTERM.
 - Minimum 80×24; degrade gracefully below 100 columns.
 

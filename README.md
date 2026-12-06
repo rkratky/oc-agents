@@ -71,10 +71,24 @@ In a filter field, printable keys go to the filter. In the model picker, `tab` s
 | `-n`, `--no-api`        | Skip the OpenCode API and use file-only values   |
 | `-r`, `--refresh`       | Refresh the Model Compare catalog                |
 | `--catalog-url <url>`   | Override the catalog URL                         |
+| `--theme <mode>`        | Terminal theme: `auto`, `dark`, or `light`       |
 | `--no-color`            | Disable ANSI color                               |
 | `--debug`               | Write diagnostics to the state directory         |
 | `-v`, `--version`       | Print the version                                |
 | `-h`, `--help`          | Print help                                       |
+
+## Theming
+
+`oc-agents` queries the terminal background with OSC 11 and picks a dark or
+light palette. When the terminal does not answer, it uses `COLORFGBG`; when
+that is absent too, it falls back to monochrome bold/italic text with reverse
+video for the cursor row. Terminals with fewer than 256 colors always get the
+monochrome fallback.
+
+Set `--theme dark` or `--theme light` to skip detection, or export
+`OC_THEME=dark|light` for both `oc-agents` and `oc-sessions`. `NO_COLOR` and
+`--no-color` disable all styling. `FORCE_COLOR=0` also disables it; a non-zero
+`FORCE_COLOR` keeps styling on.
 
 ## What it reads
 
@@ -118,7 +132,7 @@ npm run build
 npm pack --dry-run
 ```
 
-The implementation plan is in `docs/superpowers/plans/`, and the full design is in `SPEC.md` and `DESIGN.md`.
+The full design is in `SPEC.md` and `DESIGN.md`.
 
 ## License
 

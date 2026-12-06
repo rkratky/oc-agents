@@ -23,7 +23,35 @@ import {
   type ModelCatalog,
   type OpenCodeModel,
 } from "./sources/opencode.js";
+import { type ColorRole, roleColor, roleProps, useTheme } from "./theme.js";
 import { cacheDir, stateDir } from "./util/paths.js";
+
+type StyleOptions = { bold?: boolean; italic?: boolean };
+
+function useStyles(): {
+  style: (
+    role: ColorRole,
+    options?: StyleOptions,
+  ) => {
+    color?: string;
+    bold?: boolean;
+    italic?: boolean;
+  };
+  fg: (role: ColorRole) => string | undefined;
+  selection: (active: boolean) => { inverse?: boolean };
+} {
+  const theme = useTheme();
+  return {
+    style: (role, options) => roleProps(theme.palette, role, theme.depth, options),
+    fg: (role) => roleColor(theme.palette, role, theme.depth),
+    selection: (active) => (active && theme.palette.name !== "plain" ? { inverse: true } : {}),
+  };
+}
+
+function Muted(props: { children: React.ReactNode }): React.ReactElement {
+  const { style } = useStyles();
+  return <Text {...style("muted")}>{props.children}</Text>;
+}
 
 export type ChangeSummary = {
   summary: string;
@@ -73,6 +101,7 @@ type Modal = "picker" | "variant" | "diff" | "help" | "custom" | null;
 
 export function App(props: Props): React.ReactElement {
   const app = useApp();
+  const { style, fg } = useStyles();
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [models, setModels] = useState<ModelCatalog | null>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -513,8 +542,8 @@ export function App(props: Props): React.ReactElement {
   if (!discovery) {
     return (
       <Box flexDirection="column">
-        <Text bold>oc-agents</Text>
-        <Text>{message}</Text>
+        <Text {...style("body", { bold: true })}>oc-agents</Text>
+        <Text {...style("muted")}>{message}</Text>
       </Box>
     );
   }
@@ -534,15 +563,15 @@ export function App(props: Props): React.ReactElement {
       {modal === "help" ? (
         <Help />
       ) : (
-        <Box borderStyle="round" paddingX={1} flexDirection="column">
+        <Box borderStyle="round" borderColor={fg("chrome")} paddingX={1} flexDirection="column">
           <Header discovery={discovery} catalogAge={catalogAge} message={message} />
           {warnings.slice(0, 3).map((warning) => (
-            <Text key={warning} color="yellow">
+            <Text key={warning} {...style("warning")}>
               ! {sanitizeDisplay(warning)}
             </Text>
           ))}
           {agentFilter || filterMode ? (
-            <Text color="cyan">
+            <Text {...style("accent", { bold: false })}>
               filter: {agentFilter}
               {filterMode ? " (typing)" : ""}
             </Text>
@@ -577,11 +606,20 @@ export function App(props: Props): React.ReactElement {
         <Variant variants={pending.variants} cursor={variantCursor} model={pending.model} />
       ) : null}
       {modal === "custom" ? (
-        <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
-          <Text bold>Custom model id</Text>
+        <Box
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={fg("chrome")}
+          paddingX={1}
+          marginTop={1}
+        >
+          <Text {...style("body", { bold: true })}>Custom model id</Text>
           <Text>{customValue || "(provider/model or provider/model#variant)"}</Text>
-          <Text dimColor>
-            <Key>enter</Key> accept · <Key>esc</Key> back
+          <Text>
+            <Key>enter</Key>
+            <Muted> accept · </Muted>
+            <Key>esc</Key>
+            <Muted> back</Muted>
           </Text>
         </Box>
       ) : null}
@@ -731,13 +769,14 @@ function Header(props: {
   catalogAge: string;
   message: string;
 }): React.ReactElement {
+  const { style } = useStyles();
   return (
     <Box flexDirection="column" marginBottom={1}>
-      <Text bold wrap="truncate">
+      <Text {...style("body", { bold: true })} wrap="truncate">
         oc-agents 0.1.0 · {sanitizeDisplay(props.discovery.info.location)} · catalog{" "}
         {props.catalogAge}
       </Text>
-      {props.message ? <Text color="yellow">{props.message}</Text> : null}
+      {props.message ? <Text {...style("warning")}>{props.message}</Text> : null}
     </Box>
   );
 }
@@ -749,7 +788,8 @@ function RowList(props: {
   changed: Set<string>;
   width: number;
 }): React.ReactElement {
-  if (props.rows.length === 0) return <Text dimColor>No agents found</Text>;
+  const { style, selection } = useStyles();
+  if (props.rows.length === 0) return <Text {...style("muted")}>No agents found</Text>;
   const nameWidth = Math.min(
     26,
     Math.max(10, ...props.rows.map((row) => sanitizeDisplay(row.label).length)),
@@ -768,26 +808,16 @@ function RowList(props: {
         const model = sanitizeDisplay(row.model ? formatModelRef(row.model) : "inherits default");
         return (
           <Box key={row.key} flexDirection="column">
-            {group ? (
-              <Text bold color="magenta">
-                {group}
-              </Text>
-            ) : null}
-            <Text
-              backgroundColor={cursor ? "blue" : undefined}
-              color={cursor ? "white" : undefined}
-              wrap="truncate"
-            >
+            {group ? <Text {...style("accent", { bold: true })}>{group}</Text> : null}
+            <Text {...selection(cursor)} wrap="truncate">
               {cursor ? ">" : " "}{" "}
-              <Text color={cursor ? "white" : checked || isChanged ? "green" : undefined}>
+              <Text {...(cursor ? {} : checked || isChanged ? style("success") : {})}>
                 {checked ? "[x]" : isChanged ? "[✓]" : "[ ]"}
               </Text>{" "}
-              <Text bold color={cursor ? "white" : "cyan"}>
+              <Text {...(cursor ? {} : style("accent", { bold: true }))}>
                 {(name + badges).padEnd(nameWidth)}
               </Text>{" "}
-              <Text color={cursor ? "white" : undefined} dimColor={!cursor}>
-                {model}
-              </Text>
+              <Text {...(cursor ? {} : style("muted"))}>{model}</Text>
             </Text>
           </Box>
         );
@@ -797,22 +827,22 @@ function RowList(props: {
 }
 
 function DetailLine(props: { label: string; value: string; dim?: boolean }): React.ReactElement {
+  const { style } = useStyles();
   return (
-    <Text wrap="truncate" dimColor={props.dim}>
-      <Text bold color="magenta">
-        {props.label}:
-      </Text>{" "}
-      {props.value}
+    <Text wrap="truncate">
+      <Text {...style("accent", { bold: true })}>{props.label}:</Text>{" "}
+      <Text {...(props.dim ? style("muted") : {})}>{props.value}</Text>
     </Text>
   );
 }
 
 function Detail(props: { row?: UiRow; discovery: Discovery; width: number }): React.ReactElement {
+  const { style } = useStyles();
   const row = props.row;
-  if (!row) return <Text dimColor>No selection</Text>;
+  if (!row) return <Text {...style("muted")}>No selection</Text>;
   return (
     <Box flexDirection="column">
-      <Text bold color="cyan" wrap="truncate">
+      <Text {...style("accent", { bold: true })} wrap="truncate">
         {sanitizeDisplay(row.label)}
       </Text>
       <DetailLine label="group" value={row.group} />
@@ -826,17 +856,15 @@ function Detail(props: { row?: UiRow; discovery: Discovery; width: number }): Re
       />
       <DetailLine label="source" value={sanitizeDisplay(row.source ?? "unknown")} dim />
       {row.definitionCount && row.definitionCount > 1 ? (
-        <Text color="yellow">{row.definitionCount} definitions; effective one shown</Text>
+        <Text {...style("warning")}>{row.definitionCount} definitions; effective one shown</Text>
       ) : null}
       {row.agent && row.agent.definitions.length > 0 ? (
         <Box flexDirection="column" marginTop={1}>
-          <Text bold color="magenta">
-            Definitions
-          </Text>
+          <Text {...style("accent", { bold: true })}>Definitions</Text>
           {row.agent.definitions.map((definition, index) => (
             <Text key={`${definition.file}:${index}`} wrap="truncate">
-              <Text dimColor>{definition.file ?? "env content"}:</Text>{" "}
-              <Text color="cyan">
+              <Text {...style("muted")}>{definition.file ?? "env content"}:</Text>{" "}
+              <Text {...style("accent", { bold: false })}>
                 {definition.model ? formatModelRef(definition.model) : "not set"}
               </Text>
             </Text>
@@ -848,39 +876,61 @@ function Detail(props: { row?: UiRow; discovery: Discovery; width: number }): Re
 }
 
 function Key(props: { children: React.ReactNode }): React.ReactElement {
-  return (
-    <Text bold color="cyan">
-      {props.children}
-    </Text>
-  );
+  const { style } = useStyles();
+  return <Text {...style("accent", { bold: true })}>{props.children}</Text>;
 }
 
 function Footer(props: { selected: number; target: string; columns: number }): React.ReactElement {
   const line = (
     <>
-      {props.selected} sel · {props.target} · <Key>space</Key> select · <Key>a</Key>/<Key>A</Key>{" "}
-      group · <Key>d</Key>/<Key>D</Key> clear · <Key>enter</Key>/<Key>m</Key> model · <Key>u</Key>{" "}
-      undo · <Key>?</Key> help · <Key>q</Key> quit
+      <Muted>
+        {props.selected} sel · {props.target} ·{" "}
+      </Muted>
+      <Key>space</Key>
+      <Muted> select · </Muted>
+      <Key>a</Key>/<Key>A</Key>
+      <Muted> group · </Muted>
+      <Key>d</Key>/<Key>D</Key>
+      <Muted> clear · </Muted>
+      <Key>enter</Key>/<Key>m</Key>
+      <Muted> model · </Muted>
+      <Key>u</Key>
+      <Muted> undo · </Muted>
+      <Key>?</Key>
+      <Muted> help · </Muted>
+      <Key>q</Key>
+      <Muted> quit</Muted>
     </>
   );
   if (props.columns >= 100) {
     return (
       <Box marginTop={1}>
-        <Text dimColor wrap="truncate">
-          {line}
-        </Text>
+        <Text wrap="truncate">{line}</Text>
       </Box>
     );
   }
   return (
     <Box marginTop={1} flexDirection="column">
-      <Text dimColor wrap="truncate">
-        {props.selected} sel · {props.target} · <Key>space</Key> select · <Key>a</Key>/<Key>A</Key>{" "}
-        group · <Key>d</Key>/<Key>D</Key> clear
+      <Text wrap="truncate">
+        <Muted>
+          {props.selected} sel · {props.target} ·{" "}
+        </Muted>
+        <Key>space</Key>
+        <Muted> select · </Muted>
+        <Key>a</Key>/<Key>A</Key>
+        <Muted> group · </Muted>
+        <Key>d</Key>/<Key>D</Key>
+        <Muted> clear</Muted>
       </Text>
-      <Text dimColor wrap="truncate">
-        <Key>enter</Key>/<Key>m</Key> model · <Key>u</Key> undo · <Key>?</Key> help · <Key>q</Key>{" "}
-        quit
+      <Text wrap="truncate">
+        <Key>enter</Key>/<Key>m</Key>
+        <Muted> model · </Muted>
+        <Key>u</Key>
+        <Muted> undo · </Muted>
+        <Key>?</Key>
+        <Muted> help · </Muted>
+        <Key>q</Key>
+        <Muted> quit</Muted>
       </Text>
     </Box>
   );
@@ -899,6 +949,7 @@ function Picker(props: {
   priority: Priority;
   total: number;
 }): React.ReactElement {
+  const { style, fg, selection } = useStyles();
   const start = Math.max(0, Math.min(props.cursor - 8, props.items.length - 18));
   const visible = props.items.slice(start, start + 18);
   const labelWidth = Math.min(
@@ -912,51 +963,53 @@ function Picker(props: {
     ),
   );
   return (
-    <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
-      <Text bold>Choose a model for the selected rows</Text>
+    <Box
+      flexDirection="column"
+      borderStyle="round"
+      borderColor={fg("chrome")}
+      paddingX={1}
+      marginTop={1}
+    >
+      <Text {...style("body", { bold: true })}>Choose a model for the selected rows</Text>
       <Text>
-        filter: <Text color="cyan">{props.filter || "(type to search)"}</Text>
+        <Muted>filter: </Muted>
+        <Text {...style("accent", { bold: false })}>{props.filter || "(type to search)"}</Text>
       </Text>
       <Text>
-        priority:{" "}
-        <Text bold color="cyan">
-          {props.priority}
-        </Text>{" "}
-        (<Key>tab</Key> switches) · {props.total} models
+        <Muted>priority: </Muted>
+        <Text {...style("accent", { bold: true })}>{props.priority}</Text>
+        <Muted> (</Muted>
+        <Key>tab</Key>
+        <Muted> switches) · {props.total} models</Muted>
       </Text>
       <Box flexDirection="column" marginTop={1} marginBottom={1}>
-        <Text bold color="white">
+        <Text {...style("accent", { bold: true })}>
+          {"  "}
           {"SOURCE".padEnd(14)} {"MODEL".padEnd(labelWidth)} INFO
         </Text>
         {visible.map((item, index) => {
           const absolute = start + index;
           const suffix = item.model.variant ? `#${item.model.variant}` : "";
           const gap = " ".repeat(Math.max(0, labelWidth - item.label.length - suffix.length));
+          const cursor = absolute === props.cursor;
           return (
-            <Text
-              key={`${item.section}:${item.label}:${index}`}
-              backgroundColor={absolute === props.cursor ? "blue" : undefined}
-              color={absolute === props.cursor ? "white" : undefined}
-            >
-              <Text color={absolute === props.cursor ? "white" : "magenta"}>
-                {pickerSource(item).padEnd(14)}
-              </Text>{" "}
-              <Text bold color={absolute === props.cursor ? "white" : "cyan"}>
-                {item.label}
-              </Text>
+            <Text key={`${item.section}:${item.label}:${index}`} {...selection(cursor)}>
+              <Text>{cursor ? "> " : "  "}</Text>
+              <Text {...(cursor ? {} : style("muted"))}>{pickerSource(item).padEnd(14)}</Text>{" "}
+              <Text {...(cursor ? {} : style("accent", { bold: true }))}>{item.label}</Text>
               {suffix ? (
-                <Text bold color="yellow">
-                  {suffix}
-                </Text>
+                <Text {...(cursor ? {} : style("warning", { bold: true }))}>{suffix}</Text>
               ) : null}
-              <Text>{gap}</Text>{" "}
-              <Text color={absolute === props.cursor ? "white" : "gray"}>{item.note ?? ""}</Text>
+              <Text>{gap}</Text> <Text {...(cursor ? {} : style("muted"))}>{item.note ?? ""}</Text>
             </Text>
           );
         })}
       </Box>
-      <Text dimColor>
-        <Key>enter</Key> choose · <Key>esc</Key> cancel · type to filter
+      <Text>
+        <Key>enter</Key>
+        <Muted> choose · </Muted>
+        <Key>esc</Key>
+        <Muted> cancel · type to filter</Muted>
       </Text>
     </Box>
   );
@@ -967,50 +1020,72 @@ function Variant(props: {
   cursor: number;
   model: ModelRef;
 }): React.ReactElement {
+  const { style, fg, selection } = useStyles();
   return (
-    <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
-      <Text bold>Variant for {formatModelRef(props.model)}</Text>
-      {props.variants.map((variant, index) => (
-        <Text key={variant || "default"} inverse={index === props.cursor}>
-          {variant || "model default"}
-        </Text>
-      ))}
-      <Text dimColor>
-        <Key>enter</Key> choose · <Key>esc</Key> cancel
+    <Box
+      flexDirection="column"
+      borderStyle="round"
+      borderColor={fg("chrome")}
+      paddingX={1}
+      marginTop={1}
+    >
+      <Text {...style("body", { bold: true })}>Variant for {formatModelRef(props.model)}</Text>
+      {props.variants.map((variant, index) => {
+        const cursor = index === props.cursor;
+        return (
+          <Text key={variant || "default"} {...selection(cursor)}>
+            {cursor ? "> " : "  "}
+            {variant || "model default"}
+          </Text>
+        );
+      })}
+      <Text>
+        <Key>enter</Key>
+        <Muted> choose · </Muted>
+        <Key>esc</Key>
+        <Muted> cancel</Muted>
       </Text>
     </Box>
   );
 }
 
 function Diff(props: { diff: string; plan: EditPlan }): React.ReactElement {
+  const { style, fg } = useStyles();
   const lines = props.diff.split("\n").slice(0, 40);
   return (
-    <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
-      <Text bold>{props.plan.summary}</Text>
+    <Box
+      flexDirection="column"
+      borderStyle="round"
+      borderColor={fg("chrome")}
+      paddingX={1}
+      marginTop={1}
+    >
+      <Text {...style("body", { bold: true })}>{props.plan.summary}</Text>
       {props.plan.warnings.map((warning) => (
-        <Text key={warning} color="yellow">
+        <Text key={warning} {...style("warning")}>
           ! {warning}
         </Text>
       ))}
       {lines.map((line, index) => (
         <Text
           key={index}
-          color={
-            line.startsWith("+")
-              ? "green"
-              : line.startsWith("-")
-                ? "red"
-                : line.startsWith("@@")
-                  ? "cyan"
-                  : undefined
-          }
+          {...(line.startsWith("+")
+            ? style("success")
+            : line.startsWith("-")
+              ? style("danger")
+              : line.startsWith("@@")
+                ? style("accent", { bold: false })
+                : {})}
         >
           {line}
         </Text>
       ))}
       <Box marginTop={1}>
-        <Text dimColor>
-          <Key>enter</Key>/<Key>y</Key> apply · <Key>esc</Key>/<Key>n</Key> cancel
+        <Text>
+          <Key>enter</Key>/<Key>y</Key>
+          <Muted> apply · </Muted>
+          <Key>esc</Key>/<Key>n</Key>
+          <Muted> cancel</Muted>
         </Text>
       </Box>
     </Box>
@@ -1018,6 +1093,7 @@ function Diff(props: { diff: string; plan: EditPlan }): React.ReactElement {
 }
 
 function Help(): React.ReactElement {
+  const { style, fg } = useStyles();
   const entries: Array<[string, string]> = [
     ["up / down", "move"],
     ["space", "select or deselect"],
@@ -1037,20 +1113,19 @@ function Help(): React.ReactElement {
     ["esc", "close this help"],
   ];
   return (
-    <Box flexDirection="column" borderStyle="round" paddingX={1}>
-      <Text bold color="cyan">
-        Keys
-      </Text>
+    <Box flexDirection="column" borderStyle="round" borderColor={fg("chrome")} paddingX={1}>
+      <Text {...style("accent", { bold: true })}>Keys</Text>
       {entries.map(([key, description]) => (
         <Text key={key}>
-          <Text bold color="cyan">
-            {key.padEnd(12)}
-          </Text>{" "}
-          {description}
+          <Text {...style("accent", { bold: true })}>{key.padEnd(12)}</Text>{" "}
+          <Text {...style("muted")}>{description}</Text>
         </Text>
       ))}
-      <Text dimColor>
-        <Text color="green">[✓]</Text> changed this run · <Text color="green">[x]</Text> selected
+      <Text>
+        <Text {...style("success")}>[✓]</Text>
+        <Muted> changed this run · </Muted>
+        <Text {...style("success")}>[x]</Text>
+        <Muted> selected</Muted>
       </Text>
     </Box>
   );
